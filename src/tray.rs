@@ -17,9 +17,7 @@ pub enum MenuAction {
     SetPreset(Preset),
     SetAnchor(Anchor),
     NextMonitor,
-    /// Opacité globale, en %
-    SetOpacity(u8),
-    /// Opacité du fond seul, en %
+    /// Opacité du fond, en % (le texte reste toujours opaque)
     SetBackground(u8),
     /// true = AVG/Min/Max/1% Low depuis le reset ; false = fenêtre glissante
     SetCumulative(bool),
@@ -37,7 +35,6 @@ pub struct MenuState {
     pub anchor: Anchor,
     pub monitor: u32,
     pub monitor_count: u32,
-    pub opacity_pct: u8,
     pub background_pct: u8,
     pub cumulative: bool,
     pub window_seconds: f32,
@@ -49,8 +46,7 @@ pub struct MenuState {
     pub hk_opacity_down: String,
 }
 
-pub const OPACITY_STEPS: [u8; 8] = [100, 90, 80, 70, 60, 50, 40, 30];
-pub const BACKGROUND_STEPS: [u8; 6] = [100, 80, 60, 40, 20, 0];
+pub const BACKGROUND_STEPS: [u8; 11] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 0];
 
 pub struct Tray {
     nid: NOTIFYICONDATAW,
@@ -105,7 +101,6 @@ const ID_PRESET: usize = 10;
 const ID_ANCHOR: usize = 20;
 const ID_MONITOR: usize = 30;
 const ID_RESET: usize = 40;
-const ID_OPACITY: usize = 60;
 const ID_BACKGROUND: usize = 70;
 const ID_STATS_WINDOW: usize = 80;
 const ID_STATS_CUMUL: usize = 81;
@@ -124,7 +119,6 @@ pub fn show_menu(hwnd: HWND, st: &MenuState) -> Option<MenuAction> {
         let menu = CreatePopupMenu().ok()?;
         let presets = CreatePopupMenu().ok()?;
         let anchors = CreatePopupMenu().ok()?;
-        let opacity = CreatePopupMenu().ok()?;
         let background = CreatePopupMenu().ok()?;
         let stats = CreatePopupMenu().ok()?;
         let mut keep = Vec::new(); // garde les chaînes UTF-16 vivantes
@@ -143,21 +137,16 @@ pub fn show_menu(hwnd: HWND, st: &MenuState) -> Option<MenuAction> {
 
         // Coche la valeur la plus proche de la valeur actuelle.
         let nearest = |steps: &[u8], v: u8| *steps.iter().min_by_key(|&&s| (s as i32 - v as i32).abs()).unwrap_or(&100);
-        let op_sel = nearest(&OPACITY_STEPS, st.opacity_pct);
-        for (i, v) in OPACITY_STEPS.iter().enumerate() {
-            item(opacity, MF_STRING | chk(*v == op_sel), ID_OPACITY + i, wide(&format!("{v} %")));
-        }
-        item(opacity, MF_SEPARATOR, 0, wide(""));
-        item(opacity, MF_STRING | MF_GRAYED, 0, hint("Plus opaque", &st.hk_opacity_up));
-        item(opacity, MF_STRING | MF_GRAYED, 0, hint("Plus transparent", &st.hk_opacity_down));
-        item(opacity, MF_STRING | MF_GRAYED, 0, wide("Molette sur l'overlay déverrouillé"));
         let bg_sel = nearest(&BACKGROUND_STEPS, st.background_pct);
         for (i, v) in BACKGROUND_STEPS.iter().enumerate() {
             let label = if *v == 0 { "Aucun (texte seul)".to_owned() } else { format!("{v} %") };
             item(background, MF_STRING | chk(*v == bg_sel), ID_BACKGROUND + i, wide(&label));
         }
         item(background, MF_SEPARATOR, 0, wide(""));
-        item(background, MF_STRING | MF_GRAYED, 0, wide("Ctrl + molette sur l'overlay déverrouillé"));
+        item(background, MF_STRING | MF_GRAYED, 0, hint("Plus opaque", &st.hk_opacity_up));
+        item(background, MF_STRING | MF_GRAYED, 0, hint("Plus transparent", &st.hk_opacity_down));
+        item(background, MF_STRING | MF_GRAYED, 0, wide("Molette sur l'overlay déverrouillé"));
+        item(background, MF_STRING | MF_GRAYED, 0, wide("Le texte reste toujours opaque"));
         let win = format!("Fenêtre glissante ({:.0} s)", if st.cumulative { 10.0 } else { st.window_seconds });
         item(stats, MF_STRING | chk(!st.cumulative), ID_STATS_WINDOW, wide(&win));
         item(stats, MF_STRING | chk(st.cumulative), ID_STATS_CUMUL, wide("Depuis le dernier reset (type Afterburner)"));
@@ -166,8 +155,7 @@ pub fn show_menu(hwnd: HWND, st: &MenuState) -> Option<MenuAction> {
         item(menu, MF_STRING | chk(st.locked), ID_LOCK, hint("Verrouiller (clics traversants)", &st.hk_lock));
         item(menu, MF_STRING | MF_POPUP, presets.0 as usize, hint("Preset", &st.hk_preset));
         item(menu, MF_STRING | MF_POPUP, anchors.0 as usize, wide("Position"));
-        item(menu, MF_STRING | MF_POPUP, opacity.0 as usize, wide("Opacité"));
-        item(menu, MF_STRING | MF_POPUP, background.0 as usize, wide("Fond"));
+        item(menu, MF_STRING | MF_POPUP, background.0 as usize, wide("Opacité du fond"));
         item(menu, MF_STRING | MF_POPUP, stats.0 as usize, wide("Stats FPS (AVG / Min / Max / 1% Low)"));
         let mon = format!("Écran suivant ({}/{})", st.monitor + 1, st.monitor_count.max(1));
         item(menu, MF_STRING, ID_MONITOR, wide(&mon));
@@ -197,9 +185,6 @@ pub fn show_menu(hwnd: HWND, st: &MenuState) -> Option<MenuAction> {
                 MenuAction::SetAnchor(Anchor::ALL[i - ID_ANCHOR])
             }
             ID_MONITOR => MenuAction::NextMonitor,
-            i if (ID_OPACITY..ID_OPACITY + OPACITY_STEPS.len()).contains(&i) => {
-                MenuAction::SetOpacity(OPACITY_STEPS[i - ID_OPACITY])
-            }
             i if (ID_BACKGROUND..ID_BACKGROUND + BACKGROUND_STEPS.len()).contains(&i) => {
                 MenuAction::SetBackground(BACKGROUND_STEPS[i - ID_BACKGROUND])
             }

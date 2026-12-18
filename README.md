@@ -40,14 +40,16 @@ Si une source est absente, la valeur affiche `--` : aucun plantage, aucune boît
 | `Ctrl+Shift+F10` | Verrouiller (clics traversants) / déverrouiller (glisser-déposer) |
 | `Ctrl+Shift+F11` | Preset suivant : Discret → Complet → Barre |
 | `Ctrl+Shift+F12` | Réinitialiser AVG / Min / Max / 1 % Low |
-| `Ctrl+Shift+PageUp` / `PageDown` | Opacité de l'overlay +10 % / −10 % |
+| `Ctrl+Shift+PageUp` / `PageDown` | Opacité du fond +10 % / −10 % |
 
 ### Opacité
 
-Trois façons de régler l'opacité, toutes sauvegardées dans `config.toml` :
-- **Menu de l'icône** : *Opacité* règle l'overlay entier, de 100 % à 30 %. *Fond* règle seulement le fond, de 100 % à « aucun » : le texte reste net.
+L'opacité ne s'applique qu'au **fond** : le texte et les graphes restent toujours 100 % opaques. Quand le fond devient très transparent (moins de ~40 %), une légère ombre est ajoutée sous le texte pour qu'il reste lisible sur n'importe quelle image de jeu.
+
+Trois façons de la régler, toutes sauvegardées dans `config.toml` (`[theme] background_alpha`) :
+- **Menu de l'icône** : *Opacité du fond*, de 100 % à « aucun (texte seul) », par pas de 10 %.
 - **Raccourcis** : `Ctrl+Shift+PageUp` et `Ctrl+Shift+PageDown`, par pas de 10 %.
-- **Molette** sur l'overlay déverrouillé (`Ctrl+Shift+F10`) : la molette règle l'opacité de l'overlay, `Ctrl` + molette celle du fond.
+- **Molette** sur l'overlay déverrouillé (`Ctrl+Shift+F10`), par pas de 5 %.
 
 ### AVG / Min / Max / 1 % Low
 
@@ -61,10 +63,10 @@ Ils sont configurables dans `config.toml`, avec la syntaxe `"Ctrl+Shift+F9"`, `"
 
 Le fichier `config.toml` est commenté. Il est **relu à chaud** (environ 1 s après l'enregistrement) et **sauvegardé automatiquement** quand on déplace l'overlay ou qu'on change de preset. La version par défaut est [`config/default.toml`](config/default.toml). Principales clés :
 
-- `[general]` : `preset`, `locked`, `monitor` (0 = principal), `anchor` (`top-left`, `top-right`, `bottom-left`, `bottom-right` ou `custom`), `opacity`, `render_hz` (rafraîchissement de l'affichage), `metrics_interval_ms` (lecture des capteurs, indépendante du rendu) ;
+- `[general]` : `preset`, `locked`, `monitor` (0 = principal), `anchor` (`top-left`, `top-right`, `bottom-left`, `bottom-right` ou `custom`), `render_hz` (rafraîchissement de l'affichage), `metrics_interval_ms` (lecture des capteurs, indépendante du rendu) ;
 - `[fps]` : `window_seconds` (fenêtre glissante des stats), `target_process` (vide = jeu au premier plan) ;
 - `[metrics]` : chaque métrique s'active ou se désactive, avec en plus `ping_host` ;
-- `[theme]` : police, taille, couleurs `#RRGGBB`, opacité du fond, arrondi.
+- `[theme]` : police, taille, couleurs `#RRGGBB`, opacité du fond (`background_alpha`), arrondi.
 
 ## Compiler
 
@@ -81,8 +83,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build_zip.ps1
 Le script lance les tests, compile en release (`opt-level=3`, `lto`, `codegen-units=1`, `strip`, `panic=abort`) puis produit :
 
 ```
-dist\PerfOverlay-v0.2.0-win64.zip         (perfoverlay.exe, config.toml, LISEZMOI.txt, outils\autoriser-fps.ps1)
-dist\PerfOverlay-v0.2.0-win64.zip.sha256
+dist\PerfOverlay-v0.3.0-win64.zip         (perfoverlay.exe, config.toml, LISEZMOI.txt, outils\autoriser-fps.ps1)
+dist\PerfOverlay-v0.3.0-win64.zip.sha256
 ```
 
 La CI GitHub Actions (`.github/workflows/build.yml`) fait la même chose sur `windows-latest`. Elle publie aussi une Release quand on pousse un tag `v*`.
@@ -116,6 +118,7 @@ Leviers si besoin : baisser `render_hz` (5 suffit en mode Discret), monter `metr
 |---|---|
 | `FPS: droits ETW manquants` | Voir l'étape 3 de l'installation, ou lancer en administrateur. |
 | FPS qui ne bougent plus ou AVG faux (v0.1.0) | Corrigé en v0.2.0. Les événements ETW arrivaient dans le désordre (un tampon par cœur CPU) et par paquets d'1 s, ce qui faisait perdre des images. Ils sont maintenant livrés dans l'ordre toutes les 100 ms. |
+| FPS bloqués après une pause du jeu (v0.2.0) | Corrigé en v0.3.0. Beaucoup de jeux affichent le menu pause sur une seconde swapchain ; l'overlay restait accroché à celle-ci après la reprise. Il suit maintenant la swapchain la plus active du jeu (bascule en moins d'une seconde). Si `target_process` est vide, revenez bien sur la fenêtre du jeu (premier plan). |
 | `FPS: aucun rendu détecté` | Le jeu n'est pas au premier plan, est en pause ou minimisé ; ou c'est un jeu Vulkan/OpenGL qui ne présente pas via DXGI. NVIDIA : *Méthode de présentation Vulkan/OpenGL → Préférer superposé sur DXGI*. Sinon, forcer `target_process = "jeu.exe"`. |
 | Overlay invisible en jeu | Plein écran exclusif « véritable » : passer le jeu en *fenêtré sans bordure*. |
 | Température CPU `--` | HWiNFO (*Shared Memory Support*) ou LibreHardwareMonitor (*Remote Web Server*) ne tourne pas. Si le libellé du capteur est inhabituel, le renseigner dans `cpu_temp_label`. |

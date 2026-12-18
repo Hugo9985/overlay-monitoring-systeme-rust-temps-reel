@@ -222,8 +222,8 @@ impl App {
                     HotkeyAction::NextPreset => self.menu_action(MenuAction::SetPreset(self.cfg.general.preset.next())),
                     HotkeyAction::ResetStats => self.menu_action(MenuAction::ResetStats),
                     HotkeyAction::Quit => Post::Quit,
-                    HotkeyAction::OpacityUp => self.adjust_opacity(0.1),
-                    HotkeyAction::OpacityDown => self.adjust_opacity(-0.1),
+                    HotkeyAction::OpacityUp => self.adjust_background(0.1),
+                    HotkeyAction::OpacityDown => self.adjust_background(-0.1),
                 })
             }
             WM_APP_TRAY => {
@@ -235,12 +235,11 @@ impl App {
                 }
             }
             WM_NCRBUTTONUP => Some(Post::Menu(self.menu_state())),
-            // Overlay déverrouillé : molette = opacité, Ctrl + molette = opacité du fond.
+            // Overlay déverrouillé : molette = opacité du fond (le texte reste opaque).
             WM_MOUSEWHEEL if !self.cfg.general.locked => {
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
                 let step = if delta > 0 { 0.05 } else { -0.05 };
-                let ctrl = wp.0 & 0x0008 != 0; // MK_CONTROL
-                Some(if ctrl { self.adjust_background(step) } else { self.adjust_opacity(step) })
+                Some(self.adjust_background(step))
             }
             WM_ENTERSIZEMOVE => {
                 self.dragging = true;
@@ -366,7 +365,8 @@ impl App {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: (self.cfg.general.opacity * 255.0).round() as u8,
+            // Pas d'opacité globale : seul le fond est translucide (alpha par pixel).
+            SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let pos = POINT { x: self.pos.0, y: self.pos.1 };
@@ -494,7 +494,6 @@ impl App {
             anchor: g.anchor,
             monitor: g.monitor.min(self.monitors.len().saturating_sub(1) as u32),
             monitor_count: self.monitors.len() as u32,
-            opacity_pct: (g.opacity * 100.0).round() as u8,
             background_pct: (self.cfg.theme.background_alpha * 100.0).round() as u8,
             cumulative: self.cfg.fps.window_seconds <= 0.0,
             window_seconds: self.last_window_seconds,
@@ -518,7 +517,6 @@ impl App {
                 let n = self.monitors.len().max(1) as u32;
                 g.monitor = (g.monitor.min(n - 1) + 1) % n;
             }
-            MenuAction::SetOpacity(pct) => g.opacity = (pct as f32 / 100.0).clamp(0.1, 1.0),
             MenuAction::SetBackground(pct) => self.cfg.theme.background_alpha = (pct as f32 / 100.0).clamp(0.0, 1.0),
             MenuAction::SetCumulative(on) => {
                 if on {
@@ -545,13 +543,6 @@ impl App {
             }
             MenuAction::Quit => return Post::Quit,
         }
-        self.config_changed();
-        Post::None
-    }
-
-    fn adjust_opacity(&mut self, delta: f32) -> Post {
-        let g = &mut self.cfg.general;
-        g.opacity = ((g.opacity + delta) * 20.0).round().clamp(2.0, 20.0) / 20.0;
         self.config_changed();
         Post::None
     }

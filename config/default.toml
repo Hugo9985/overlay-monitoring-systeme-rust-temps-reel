@@ -14,7 +14,6 @@ anchor = "top-left"         # "top-left" | "top-right" | "bottom-left" | "bottom
 offset_x = 20               # position si anchor = "custom" (px depuis le coin haut-gauche de l'écran)
 offset_y = 20
 margin = 12                 # marge (px) par rapport au bord de l'écran pour les ancres
-opacity = 1.0               # opacité globale de l'overlay (0.1 à 1.0) — aussi : raccourcis, menu, molette
 render_hz = 10              # fréquence de rafraîchissement de l'affichage (1 à 60)
 metrics_interval_ms = 500    # fréquence de lecture des capteurs CPU/GPU/RAM (100 à 10000)
 topmost_reassert_ms = 2000   # ré-affirme le "toujours au premier plan" (certains jeux le volent)
@@ -49,15 +48,15 @@ toggle_visible = "Ctrl+Shift+F9"
 toggle_lock = "Ctrl+Shift+F10"
 next_preset = "Ctrl+Shift+F11"
 reset_stats = "Ctrl+Shift+F12"
-opacity_up = "Ctrl+Shift+PageUp"           # opacité +10 %
-opacity_down = "Ctrl+Shift+PageDown"       # opacité -10 %
+opacity_up = "Ctrl+Shift+PageUp"           # opacité du fond +10 %
+opacity_down = "Ctrl+Shift+PageDown"       # opacité du fond -10 %
 quit = ""                     # vide = désactivé (quitter via l'icône de la zone de notification)
 
 [theme]
 font_path = ""                # vide = Consolas (C:\Windows\Fonts\consola.ttf)
 font_size = 14.0
 background = "#0B0E14"
-background_alpha = 0.6      # opacité du fond seul (0 = texte sans fond)
+background_alpha = 0.6      # opacité du fond (0 = texte sans fond) ; le texte reste opaque — aussi : raccourcis, menu, molette
 text = "#FFFFFF"
 label = "#9AA4B2"
 accent = "#4FC3F7"

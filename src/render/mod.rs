@@ -48,11 +48,17 @@ pub struct Painter<'c, 'a> {
     cv: Option<&'c mut Canvas<'a>>,
     pub max_x: i32,
     pub max_y: i32,
+    /// Ombre portée (1 px) sous le texte, pour rester lisible sans fond.
+    shadow: Option<Rgba>,
 }
 
 impl<'c, 'a> Painter<'c, 'a> {
     pub fn new(cv: Option<&'c mut Canvas<'a>>) -> Self {
-        Self { cv, max_x: 0, max_y: 0 }
+        Self { cv, max_x: 0, max_y: 0, shadow: None }
+    }
+
+    pub fn set_text_shadow(&mut self, c: Option<Rgba>) {
+        self.shadow = c;
     }
 
     pub fn measuring(&self) -> bool {
@@ -66,6 +72,9 @@ impl<'c, 'a> Painter<'c, 'a> {
 
     /// Texte avec le haut de ligne à `y` ; renvoie le x de fin.
     pub fn text(&mut self, a: &Atlas, x: i32, y: i32, s: &str, c: Rgba) -> i32 {
+        if let (Some(sh), Some(cv)) = (self.shadow, self.cv.as_deref_mut()) {
+            a.draw(Some(cv), x + 1, y + 1, s, sh);
+        }
         let end = a.draw(self.cv.as_deref_mut(), x, y, s, c);
         self.grow(end, y + a.line_h);
         end

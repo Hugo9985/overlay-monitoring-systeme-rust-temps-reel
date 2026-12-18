@@ -120,7 +120,6 @@ pub struct General {
     pub offset_x: i32,
     pub offset_y: i32,
     pub margin: i32,
-    pub opacity: f32,
     pub render_hz: u32,
     pub metrics_interval_ms: u32,
     pub topmost_reassert_ms: u32,
@@ -137,7 +136,6 @@ impl Default for General {
             offset_x: 20,
             offset_y: 20,
             margin: 12,
-            opacity: 1.0,
             render_hz: 10,
             metrics_interval_ms: 500,
             topmost_reassert_ms: 2000,
@@ -296,7 +294,6 @@ impl Config {
 
     pub fn sanitize(&mut self) {
         let g = &mut self.general;
-        g.opacity = clamp_f(g.opacity, 0.1, 1.0, 1.0);
         g.render_hz = g.render_hz.clamp(1, 60);
         g.metrics_interval_ms = g.metrics_interval_ms.clamp(100, 10_000);
         g.topmost_reassert_ms = g.topmost_reassert_ms.clamp(250, 60_000);
@@ -337,7 +334,6 @@ anchor = {anchor}         # "top-left" | "top-right" | "bottom-left" | "bottom-r
 offset_x = {offset_x}               # position si anchor = "custom" (px depuis le coin haut-gauche de l'écran)
 offset_y = {offset_y}
 margin = {margin}                 # marge (px) par rapport au bord de l'écran pour les ancres
-opacity = {opacity}               # opacité globale de l'overlay (0.1 à 1.0) — aussi : raccourcis, menu, molette
 render_hz = {render_hz}              # fréquence de rafraîchissement de l'affichage (1 à 60)
 metrics_interval_ms = {metrics_interval_ms}    # fréquence de lecture des capteurs CPU/GPU/RAM (100 à 10000)
 topmost_reassert_ms = {topmost_reassert_ms}   # ré-affirme le "toujours au premier plan" (certains jeux le volent)
@@ -372,15 +368,15 @@ toggle_visible = {toggle_visible}
 toggle_lock = {toggle_lock}
 next_preset = {next_preset}
 reset_stats = {reset_stats}
-opacity_up = {opacity_up}           # opacité +10 %
-opacity_down = {opacity_down}       # opacité -10 %
+opacity_up = {opacity_up}           # opacité du fond +10 %
+opacity_down = {opacity_down}       # opacité du fond -10 %
 quit = {quit}                     # vide = désactivé (quitter via l'icône de la zone de notification)
 
 [theme]
 font_path = {font_path}                # vide = Consolas (C:\Windows\Fonts\consola.ttf)
 font_size = {font_size}
 background = {background}
-background_alpha = {background_alpha}      # opacité du fond seul (0 = texte sans fond)
+background_alpha = {background_alpha}      # opacité du fond (0 = texte sans fond) ; le texte reste opaque — aussi : raccourcis, menu, molette
 text = {text}
 label = {label}
 accent = {accent}
@@ -398,7 +394,6 @@ corner_radius = {corner_radius}
             offset_x = g.offset_x,
             offset_y = g.offset_y,
             margin = g.margin,
-            opacity = fl(g.opacity),
             render_hz = g.render_hz,
             metrics_interval_ms = g.metrics_interval_ms,
             topmost_reassert_ms = g.topmost_reassert_ms,
@@ -537,7 +532,7 @@ mod tests {
         cfg.general.preset = Preset::Bar;
         cfg.general.anchor = Anchor::Custom;
         cfg.general.offset_x = -1200;
-        cfg.general.opacity = 0.85;
+        cfg.theme.background_alpha = 0.35;
         cfg.theme.font_path = r"C:\Windows\Fonts\Cascadia Mono.ttf".into();
         cfg.fps.target_process = "cs2.exe".into();
         let back = Config::parse(&cfg.to_toml()).unwrap();
@@ -563,8 +558,8 @@ mod tests {
 
     #[test]
     fn partial_and_out_of_range() {
+        // `opacity` (v0.2) n'existe plus : ignoré sans erreur.
         let cfg = Config::parse("[general]\nopacity = 7.0\nrender_hz = 0\n[fps]\nwindow_seconds = 999.0\n").unwrap();
-        assert_eq!(cfg.general.opacity, 1.0);
         assert_eq!(cfg.general.render_hz, 1);
         assert_eq!(cfg.fps.window_seconds, 60.0);
         let cumul = Config::parse("[fps]\nwindow_seconds = 0.0\n").unwrap();

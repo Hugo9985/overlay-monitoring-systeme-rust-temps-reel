@@ -74,10 +74,15 @@ impl View<'_> {
     fn background(&self, p: &mut Painter, w: i32, h: i32) {
         let mut bg = self.theme.bg;
         if self.unlocked {
-            // Fond suffisamment opaque pour pouvoir attraper la fenêtre partout.
-            bg.a = bg.a.max(0x60);
+            // Alpha non nul pour pouvoir attraper la fenêtre partout, mais assez
+            // faible pour voir le réglage d'opacité du fond en direct.
+            bg.a = bg.a.max(0x10);
         }
         p.background(w, h, self.theme.radius, bg);
+        // Fond (presque) transparent : ombre sous le texte pour rester lisible.
+        if bg.a < 0x60 {
+            p.set_text_shadow(Some(Rgba::new(0, 0, 0, 0xB0)));
+        }
         if self.unlocked {
             p.outline(w, h, self.theme.accent);
         }
@@ -147,6 +152,9 @@ mod preview {
         cfg.metrics.network = true;
         cfg.metrics.audio = true;
         cfg.metrics.cpu_per_core = true;
+        if let Ok(v) = std::env::var("PERFOVERLAY_PREVIEW_BG") {
+            cfg.theme.background_alpha = v.parse().unwrap();
+        }
         let scale = 1.25;
         let fonts = Fonts::new(&font, cfg.theme.font_size * scale);
         let theme = Theme::from_config(&cfg.theme, scale);

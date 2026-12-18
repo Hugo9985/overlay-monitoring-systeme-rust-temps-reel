@@ -21,9 +21,17 @@ const MAX_FRAMETIME_MS: f64 = 1000.0;
 const INSTANT_WINDOW_MS: f64 = 500.0;
 /// Sans nouveau Present depuis ce délai, les FPS sont considérés inactifs.
 const STALE_MS: f64 = 1500.0;
-/// Une autre swapchain du jeu ne devient la référence que si la principale
-/// est muette depuis ce délai (ex. swapchain recréée après un changement de résolution).
+/// Une autre swapchain du jeu devient la référence si la principale est muette
+/// depuis ce délai (ex. swapchain recréée après un changement de résolution)...
 const SWAPCHAIN_SWITCH_MS: f64 = 500.0;
+/// ...ou si elle présente nettement plus d'images qu'elle (ex. sortie du menu
+/// pause rendu sur une autre swapchain) : au moins SWITCH_MIN_FRAMES images sur
+/// ~1 s et plus du double de la principale.
+const SWITCH_MIN_FRAMES: u32 = 8;
+/// Taille d'un "seau" de comptage d'activité par swapchain.
+const ACTIVITY_BUCKET_MS: f64 = 500.0;
+/// Nombre de swapchains suivies simultanément pour un même jeu.
+const SC_SLOTS: usize = 4;
 /// En mode cumulatif, le ring ne sert qu'aux FPS instantanés et au graphe.
 const GRAPH_WINDOW_MS: f64 = 10_000.0;
 /// Histogramme du mode cumulatif : 4000 cases de 0,05 ms = 0 à 200 ms.
@@ -116,6 +124,40 @@ impl Cumul {
     }
 }
 
+/// Activité récente d'une swapchain : nombre de Present sur ~1 s (2 seaux de 500 ms).
+#[derive(Clone, Copy, Default)]
+struct ScActivity {
+    id: u64,
+    last_qpc: i64,
+    bucket_start: i64,
+    cur: u32,
+    prev: u32,
+}
+
+impl ScActivity {
+    fn hit(&mut self, qpc: i64, bucket: i64) {
+        let elapsed = qpc - self.bucket_start;
+        if elapsed >= bucket {
+            self.prev = if elapsed < 2 * bucket { self.cur } else { 0 };
+            self.cur = 0;
+            self.bucket_start = qpc;
+        }
+        self.cur += 1;
+        self.last_qpc = qpc;
+    }
+
+    fn score(&self, now: i64, bucket: i64) -> u32 {
+        let age = now - self.bucket_start;
+        if age >= 2 * bucket {
+            0
+        } else if age >= bucket {
+            self.cur
+        } else {
+            self.cur + self.prev
+        }
+    }
+}
+
 pub struct FrameStats {
     ring: Box<[f32]>,
     head: usize, // index du plus ancien
@@ -129,6 +171,8 @@ pub struct FrameStats {
     last_pid: u32,
     swapchain: u64,
     last_qpc: i64,
+    activity: [ScActivity; SC_SLOTS],
+    bucket_ticks: i64,
     pub cur: Computed,
 }
 
@@ -147,6 +191,8 @@ impl FrameStats {
             last_pid: 0,
             swapchain: 0,
             last_qpc: 0,
+            activity: [ScActivity::default(); SC_SLOTS],
+            bucket_ticks: ((ACTIVITY_BUCKET_MS / 1000.0) * qpc_freq.max(1) as f64) as i64,
             cur: Computed::default(),
         };
         s.set_window(window_seconds);
@@ -184,16 +230,21 @@ impl FrameStats {
         if s.pid != self.last_pid {
             // Nouveau jeu au premier plan : on repart de zéro.
             self.reset();
+            self.activity = [ScActivity::default(); SC_SLOTS];
             self.last_pid = s.pid;
             self.swapchain = s.swapchain;
             self.last_qpc = s.qpc;
+            self.track(s);
             return;
         }
+        let other_score = self.track(s);
         if s.swapchain != self.swapchain {
-            // Autre swapchain du même processus : ignorée tant que la principale
-            // est active (sinon les FPS seraient additionnés / doublés).
+            // Autre swapchain du même processus : on ne compte qu'une seule
+            // swapchain (sinon les FPS seraient additionnés / doublés), mais on
+            // bascule vers la plus active (menu pause, reprise du jeu...).
             let silent_ms = (s.qpc - self.last_qpc) as f64 * self.qpc_to_ms;
-            if silent_ms > SWAPCHAIN_SWITCH_MS {
+            let main_score = self.score_of(self.swapchain, s.qpc);
+            if silent_ms > SWAPCHAIN_SWITCH_MS || (other_score >= SWITCH_MIN_FRAMES && other_score > 2 * main_score) {
                 self.swapchain = s.swapchain;
                 self.last_qpc = s.qpc;
             }
@@ -221,6 +272,25 @@ impl FrameStats {
         if self.cumulative {
             self.cum.add(dt);
         }
+    }
+
+    /// Enregistre l'activité de la swapchain de `s` ; renvoie son score récent.
+    fn track(&mut self, s: FrameSample) -> u32 {
+        let i = match self.activity.iter().position(|a| a.id == s.swapchain && a.last_qpc != 0) {
+            Some(i) => i,
+            None => {
+                // Remplace la swapchain la moins récemment active.
+                let i = (0..SC_SLOTS).min_by_key(|&i| self.activity[i].last_qpc).unwrap_or(0);
+                self.activity[i] = ScActivity { id: s.swapchain, bucket_start: s.qpc, ..Default::default() };
+                i
+            }
+        };
+        self.activity[i].hit(s.qpc, self.bucket_ticks);
+        self.activity[i].score(s.qpc, self.bucket_ticks)
+    }
+
+    fn score_of(&self, id: u64, now: i64) -> u32 {
+        self.activity.iter().find(|a| a.id == id && a.last_qpc != 0).map_or(0, |a| a.score(now, self.bucket_ticks))
     }
 
     fn trim(&mut self) {
@@ -455,6 +525,52 @@ mod tests {
             st.push(FrameSample { pid: 42, swapchain: 0x7777, qpc: t2 });
         }
         assert!((st.compute(t2).fps_now - 50.0).abs() < 0.5);
+    }
+
+    /// Scénario "pause" : le jeu passe le menu pause sur une autre swapchain
+    /// tout en continuant à présenter un peu sur la principale, puis reprend.
+    #[test]
+    fn pause_menu_then_resume_follows_active_swapchain() {
+        const MENU: u64 = 0x5555;
+        let mut st = FrameStats::new(FREQ, 10.0);
+        let mut t = feed(&mut st, &[10.0; 300]); // jeu à 100 FPS
+        // Pause 5 s : menu à 60 FPS, principale à ~2,5 FPS (toutes les 400 ms).
+        let menu_step = FREQ / 60;
+        for i in 1..=300i64 {
+            t += menu_step;
+            st.push(FrameSample { pid: 42, swapchain: MENU, qpc: t });
+            if i % 24 == 0 {
+                st.push(FrameSample { pid: 42, swapchain: SC, qpc: t + 1 });
+            }
+        }
+        assert!((st.compute(t).fps_now - 60.0).abs() < 2.0, "pendant la pause : {:?}", st.cur);
+        // Reprise : principale à 100 FPS, le menu continue à 2 FPS en fond.
+        for i in 1..=300i64 {
+            t += FREQ / 100;
+            st.push(FrameSample { pid: 42, swapchain: SC, qpc: t });
+            if i % 50 == 0 {
+                st.push(FrameSample { pid: 42, swapchain: MENU, qpc: t + 1 });
+            }
+        }
+        let c = st.compute(t);
+        assert!((c.fps_now - 100.0).abs() < 1.0, "après la reprise : {c:?}");
+    }
+
+    /// La 1re swapchain vue est secondaire et lente : on doit basculer vite
+    /// vers celle du jeu, sans attendre qu'elle se taise.
+    #[test]
+    fn slow_first_swapchain_does_not_capture() {
+        let mut st = FrameStats::new(FREQ, 10.0);
+        let mut t = 1_000_000i64;
+        st.push(FrameSample { pid: 42, swapchain: 0x1111, qpc: t });
+        for i in 1..=500i64 {
+            t += FREQ / 100;
+            st.push(FrameSample { pid: 42, swapchain: SC, qpc: t });
+            if i % 20 == 0 {
+                st.push(FrameSample { pid: 42, swapchain: 0x1111, qpc: t + 1 }); // 5 FPS
+            }
+        }
+        assert!((st.compute(t).fps_now - 100.0).abs() < 1.0, "{:?}", st.cur);
     }
 
     #[test]

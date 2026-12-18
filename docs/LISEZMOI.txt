@@ -25,12 +25,13 @@ RACCOURCIS (modifiables dans config.toml)
                   souris ; verrouillé = les clics traversent vers le jeu)
   Ctrl+Shift+F11  preset suivant (Discret > Complet > Barre)
   Ctrl+Shift+F12  réinitialiser les stats FPS (AVG / Min / Max / 1% Low)
-  Ctrl+Shift+PageUp / PageDown   opacité +10 % / -10 %
+  Ctrl+Shift+PageUp / PageDown   opacité du fond +10 % / -10 %
 
 OPACITÉ
-  Menu de l'icône > "Opacité" (overlay entier) ou "Fond" (fond seul, le
-  texte reste net). Overlay déverrouillé : molette = opacité,
-  Ctrl + molette = fond.
+  Seul le fond devient transparent : le texte reste toujours opaque
+  (avec une petite ombre quand le fond est presque invisible).
+  Menu de l'icône > "Opacité du fond", raccourcis ci-dessus, ou molette
+  sur l'overlay déverrouillé.
 
 AVG / MIN / MAX / 1% LOW
   Menu de l'icône > "Stats FPS" : fenêtre glissante (10 s) ou "depuis le
