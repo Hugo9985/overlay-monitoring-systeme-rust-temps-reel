@@ -1,0 +1,487 @@
+//! Statistiques FPS / frametime, sans allocation après init.
+//!
+//! Définitions (identiques à CapFrameX / PresentMon "MsBetweenPresents") :
+//! - frametime   = écart entre deux `Present()` consécutifs de la swapchain principale
+//! - AVG         = nb_frames / durée totale (moyenne pondérée par le temps)
+//! - Min / Max   = 1000 / frametime max, 1000 / frametime min
+//! - 1% Low      = 1000 / moyenne des 1 % de frametimes les plus longs
+//! - FPS instant = frames des 500 dernières ms / durée réelle
+//!
+//! Deux modes pour AVG / Min / Max / 1% Low (`[fps] window_seconds`) :
+//! - fenêtre glissante de N secondes (N > 0) ;
+//! - cumulatif depuis le dernier reset (N = 0), comme MSI Afterburner / RTSS.
+//!   Le 1% Low cumulatif utilise un histogramme (pas de 0,05 ms) : mémoire fixe
+//!   quelle que soit la durée de la session.
+
+use crate::shared::{FRAME_RING_CAPACITY, FrameSample};
+
+/// Au-delà, on considère une pause (alt-tab, chargement) : l'écart est ignoré.
+const MAX_FRAMETIME_MS: f64 = 1000.0;
+/// Fenêtre de calcul des FPS "instantanés".
+const INSTANT_WINDOW_MS: f64 = 500.0;
+/// Sans nouveau Present depuis ce délai, les FPS sont considérés inactifs.
+const STALE_MS: f64 = 1500.0;
+/// Une autre swapchain du jeu ne devient la référence que si la principale
+/// est muette depuis ce délai (ex. swapchain recréée après un changement de résolution).
+const SWAPCHAIN_SWITCH_MS: f64 = 500.0;
+/// En mode cumulatif, le ring ne sert qu'aux FPS instantanés et au graphe.
+const GRAPH_WINDOW_MS: f64 = 10_000.0;
+/// Histogramme du mode cumulatif : 4000 cases de 0,05 ms = 0 à 200 ms.
+const HIST_BIN_MS: f64 = 0.05;
+const HIST_BINS: usize = 4000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Computed {
+    pub valid: bool,
+    pub fps_now: f32,
+    pub frametime_ms: f32,
+    pub avg: f32,
+    pub min: f32,
+    pub max: f32,
+    pub low1: f32,
+    pub frames: u32,
+}
+
+/// Accumulateurs du mode cumulatif (depuis le reset).
+struct Cumul {
+    frames: u64,
+    ms: f64,
+    ft_min: f32,
+    ft_max: f32,
+    hist: Box<[u32]>,
+    over_n: u64,
+    over_sum: f64,
+}
+
+impl Cumul {
+    fn new() -> Self {
+        Self {
+            frames: 0,
+            ms: 0.0,
+            ft_min: f32::MAX,
+            ft_max: 0.0,
+            hist: vec![0; HIST_BINS].into_boxed_slice(),
+            over_n: 0,
+            over_sum: 0.0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.frames = 0;
+        self.ms = 0.0;
+        self.ft_min = f32::MAX;
+        self.ft_max = 0.0;
+        self.hist.fill(0);
+        self.over_n = 0;
+        self.over_sum = 0.0;
+    }
+
+    fn add(&mut self, dt: f64) {
+        self.frames += 1;
+        self.ms += dt;
+        self.ft_min = self.ft_min.min(dt as f32);
+        self.ft_max = self.ft_max.max(dt as f32);
+        let bin = (dt / HIST_BIN_MS) as usize;
+        if bin < HIST_BINS {
+            self.hist[bin] += 1;
+        } else {
+            self.over_n += 1;
+            self.over_sum += dt;
+        }
+    }
+
+    /// 1000 / moyenne des 1 % pires frametimes, depuis l'histogramme.
+    fn low1(&self) -> f32 {
+        let k = (self.frames / 100).max(1);
+        let mut need = k;
+        let mut sum = 0.0f64;
+        if self.over_n > 0 {
+            let take = need.min(self.over_n);
+            sum += self.over_sum / self.over_n as f64 * take as f64;
+            need -= take;
+        }
+        for b in (0..HIST_BINS).rev() {
+            if need == 0 {
+                break;
+            }
+            let n = self.hist[b] as u64;
+            if n == 0 {
+                continue;
+            }
+            let take = need.min(n);
+            sum += (b as f64 + 0.5) * HIST_BIN_MS * take as f64;
+            need -= take;
+        }
+        if sum > 0.0 { (1000.0 * k as f64 / sum) as f32 } else { 0.0 }
+    }
+}
+
+pub struct FrameStats {
+    ring: Box<[f32]>,
+    head: usize, // index du plus ancien
+    len: usize,
+    sum_ms: f64,
+    window_ms: f64,
+    cumulative: bool,
+    cum: Cumul,
+    scratch: Box<[f32]>,
+    qpc_to_ms: f64,
+    last_pid: u32,
+    swapchain: u64,
+    last_qpc: i64,
+    pub cur: Computed,
+}
+
+impl FrameStats {
+    pub fn new(qpc_freq: i64, window_seconds: f32) -> Self {
+        let mut s = Self {
+            ring: vec![0.0; FRAME_RING_CAPACITY].into_boxed_slice(),
+            head: 0,
+            len: 0,
+            sum_ms: 0.0,
+            window_ms: 0.0,
+            cumulative: false,
+            cum: Cumul::new(),
+            scratch: vec![0.0; FRAME_RING_CAPACITY].into_boxed_slice(),
+            qpc_to_ms: 1000.0 / qpc_freq.max(1) as f64,
+            last_pid: 0,
+            swapchain: 0,
+            last_qpc: 0,
+            cur: Computed::default(),
+        };
+        s.set_window(window_seconds);
+        s
+    }
+
+    /// `window_seconds <= 0` : mode cumulatif depuis le reset.
+    pub fn set_window(&mut self, window_seconds: f32) {
+        let cumulative = window_seconds <= 0.0;
+        if cumulative != self.cumulative {
+            self.reset();
+        }
+        self.cumulative = cumulative;
+        self.window_ms = if cumulative { GRAPH_WINDOW_MS } else { window_seconds as f64 * 1000.0 };
+        self.trim();
+    }
+
+    #[cfg(test)]
+    pub fn is_cumulative(&self) -> bool {
+        self.cumulative
+    }
+
+    /// Vide les stats (raccourci "reset"). Garde le dernier timestamp pour que
+    /// la frame suivante produise immédiatement un frametime valide.
+    pub fn reset(&mut self) {
+        self.head = 0;
+        self.len = 0;
+        self.sum_ms = 0.0;
+        self.cum.clear();
+        self.cur = Computed::default();
+    }
+
+    /// Les échantillons doivent arriver triés par `qpc` (l'UI trie chaque lot).
+    pub fn push(&mut self, s: FrameSample) {
+        if s.pid != self.last_pid {
+            // Nouveau jeu au premier plan : on repart de zéro.
+            self.reset();
+            self.last_pid = s.pid;
+            self.swapchain = s.swapchain;
+            self.last_qpc = s.qpc;
+            return;
+        }
+        if s.swapchain != self.swapchain {
+            // Autre swapchain du même processus : ignorée tant que la principale
+            // est active (sinon les FPS seraient additionnés / doublés).
+            let silent_ms = (s.qpc - self.last_qpc) as f64 * self.qpc_to_ms;
+            if silent_ms > SWAPCHAIN_SWITCH_MS {
+                self.swapchain = s.swapchain;
+                self.last_qpc = s.qpc;
+            }
+            return;
+        }
+        let dt = (s.qpc - self.last_qpc) as f64 * self.qpc_to_ms;
+        if dt <= 0.0 {
+            return; // doublon ou événement en retard
+        }
+        self.last_qpc = s.qpc;
+        if dt > MAX_FRAMETIME_MS {
+            return;
+        }
+        let cap = self.ring.len();
+        if self.len == cap {
+            self.sum_ms -= self.ring[self.head] as f64;
+            self.head = (self.head + 1) % cap;
+            self.len -= 1;
+        }
+        let idx = (self.head + self.len) % cap;
+        self.ring[idx] = dt as f32;
+        self.len += 1;
+        self.sum_ms += dt;
+        self.trim();
+        if self.cumulative {
+            self.cum.add(dt);
+        }
+    }
+
+    fn trim(&mut self) {
+        let cap = self.ring.len();
+        while self.len > 1 && self.sum_ms > self.window_ms {
+            self.sum_ms -= self.ring[self.head] as f64;
+            self.head = (self.head + 1) % cap;
+            self.len -= 1;
+        }
+        if self.len == 0 {
+            self.sum_ms = 0.0;
+        }
+    }
+
+    #[inline]
+    fn at(&self, i: usize) -> f32 {
+        self.ring[(self.head + i) % self.ring.len()]
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Itère sur les `n` frametimes les plus récents (du plus ancien au plus récent).
+    pub fn recent(&self, n: usize) -> impl ExactSizeIterator<Item = f32> + '_ {
+        let n = n.min(self.len);
+        (self.len - n..self.len).map(move |i| self.at(i))
+    }
+
+    /// Recalcule les stats. `now_qpc` sert à détecter l'arrêt du rendu.
+    /// Coût : O(n) + select_nth O(n) sur le scratch pré-alloué. Aucune allocation.
+    pub fn compute(&mut self, now_qpc: i64) -> Computed {
+        let stale = self.last_pid == 0 || (now_qpc - self.last_qpc) as f64 * self.qpc_to_ms > STALE_MS;
+        if self.len < 2 || stale {
+            self.cur = Computed { valid: false, ..Computed::default() };
+            return self.cur;
+        }
+
+        // FPS instantanés : on remonte depuis la frame la plus récente.
+        let mut acc = 0.0f64;
+        let mut n = 0u32;
+        for i in (0..self.len).rev() {
+            acc += self.at(i) as f64;
+            n += 1;
+            if acc >= INSTANT_WINDOW_MS {
+                break;
+            }
+        }
+        let fps_now = (n as f64 * 1000.0 / acc) as f32;
+        let frametime_ms = (acc / n as f64) as f32;
+
+        if self.cumulative {
+            let c = &self.cum;
+            self.cur = Computed {
+                valid: true,
+                fps_now,
+                frametime_ms,
+                avg: (c.frames as f64 * 1000.0 / c.ms) as f32,
+                min: 1000.0 / c.ft_max,
+                max: 1000.0 / c.ft_min,
+                low1: c.low1(),
+                frames: c.frames.min(u32::MAX as u64) as u32,
+            };
+            return self.cur;
+        }
+
+        // Fenêtre glissante : min / max + copie dans le scratch pour le 1% low.
+        let mut ft_min = f32::MAX;
+        let mut ft_max = 0.0f32;
+        for i in 0..self.len {
+            let v = self.at(i);
+            ft_min = ft_min.min(v);
+            ft_max = ft_max.max(v);
+            self.scratch[i] = v;
+        }
+        let k = (self.len / 100).max(1);
+        let s = &mut self.scratch[..self.len];
+        let pivot = self.len - k;
+        s.select_nth_unstable_by(pivot, f32::total_cmp);
+        let worst_sum: f64 = s[pivot..].iter().map(|&v| v as f64).sum();
+
+        self.cur = Computed {
+            valid: true,
+            fps_now,
+            frametime_ms,
+            avg: (self.len as f64 * 1000.0 / self.sum_ms) as f32,
+            min: 1000.0 / ft_max,
+            max: 1000.0 / ft_min,
+            low1: (1000.0 * k as f64 / worst_sum) as f32,
+            frames: self.len as u32,
+        };
+        self.cur
+    }
+}
+
+/// Historique fixe (courbes de charge CPU/GPU), ring de taille constante.
+pub struct History<const N: usize> {
+    data: [f32; N],
+    head: usize,
+    len: usize,
+}
+
+impl<const N: usize> History<N> {
+    pub const fn new() -> Self {
+        Self { data: [0.0; N], head: 0, len: 0 }
+    }
+    pub fn push(&mut self, v: f32) {
+        let v = if v.is_finite() { v } else { 0.0 };
+        let idx = (self.head + self.len) % N;
+        self.data[idx] = v;
+        if self.len < N {
+            self.len += 1;
+        } else {
+            self.head = (self.head + 1) % N;
+        }
+    }
+    /// Les `n` dernières valeurs, de la plus ancienne à la plus récente.
+    pub fn recent(&self, n: usize) -> impl ExactSizeIterator<Item = f32> + '_ {
+        let n = n.min(self.len);
+        (self.len - n..self.len).map(move |i| self.data[(self.head + i) % N])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FREQ: i64 = 10_000_000; // QPC à 10 MHz
+    const SC: u64 = 0xABCD;
+
+    fn feed_from(st: &mut FrameStats, mut t: i64, frametimes_ms: &[f64]) -> i64 {
+        for &ft in frametimes_ms {
+            t += (ft * FREQ as f64 / 1000.0) as i64;
+            st.push(FrameSample { pid: 42, swapchain: SC, qpc: t });
+        }
+        t
+    }
+
+    fn feed(st: &mut FrameStats, frametimes_ms: &[f64]) -> i64 {
+        let t = 1_000_000i64;
+        st.push(FrameSample { pid: 42, swapchain: SC, qpc: t });
+        feed_from(st, t, frametimes_ms)
+    }
+
+    #[test]
+    fn constant_60fps() {
+        let mut st = FrameStats::new(FREQ, 10.0);
+        let t = feed(&mut st, &[1000.0 / 60.0; 300]);
+        let c = st.compute(t);
+        assert!(c.valid);
+        assert!((c.avg - 60.0).abs() < 0.1, "{c:?}");
+        assert!((c.fps_now - 60.0).abs() < 0.5);
+        assert!((c.low1 - 60.0).abs() < 0.1);
+        assert!((c.frametime_ms - 16.667).abs() < 0.01);
+    }
+
+    #[test]
+    fn one_percent_low_catches_stutter() {
+        let mut st = FrameStats::new(FREQ, 60.0);
+        let mut fts = vec![10.0; 990];
+        fts.extend(std::iter::repeat_n(50.0, 10)); // 1 % de frames à 50 ms
+        let t = feed(&mut st, &fts);
+        let c = st.compute(t);
+        assert!((c.low1 - 20.0).abs() < 0.01, "{c:?}");
+        assert!((c.min - 20.0).abs() < 0.01);
+        assert!((c.max - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sliding_window_drops_old_frames() {
+        let mut st = FrameStats::new(FREQ, 1.0);
+        let t = feed(&mut st, &[10.0; 500]); // 5 s de frames, fenêtre 1 s
+        assert!(st.len() <= 101);
+        assert!((st.compute(t).avg - 100.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn cumulative_mode_since_reset() {
+        let mut st = FrameStats::new(FREQ, 0.0);
+        assert!(st.is_cumulative());
+        // 30 s à 100 FPS puis 30 s à 50 FPS : AVG = 4500 frames / 60 s = 75
+        let t = feed(&mut st, &[10.0; 3000]);
+        let t = feed_from(&mut st, t, &[20.0; 1500]);
+        let c = st.compute(t);
+        assert!((c.avg - 75.0).abs() < 0.1, "{c:?}");
+        assert!((c.min - 50.0).abs() < 0.1);
+        assert!((c.max - 100.0).abs() < 0.1);
+        assert!((c.low1 - 50.0).abs() < 0.2, "{c:?}");
+        assert!((c.fps_now - 50.0).abs() < 0.5);
+        assert_eq!(c.frames, 4500);
+        st.reset();
+        let t = feed_from(&mut st, t, &[5.0; 400]);
+        assert!((st.compute(t).avg - 200.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn cumulative_low1_with_long_frames() {
+        let mut st = FrameStats::new(FREQ, 0.0);
+        let mut fts = vec![10.0; 990];
+        fts.extend(std::iter::repeat_n(250.0, 10)); // au-delà de l'histogramme
+        let t = feed(&mut st, &fts);
+        assert!((st.compute(t).low1 - 4.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn secondary_swapchain_is_ignored() {
+        let mut st = FrameStats::new(FREQ, 10.0);
+        let mut t = 1_000_000i64;
+        st.push(FrameSample { pid: 42, swapchain: SC, qpc: t });
+        for i in 0..600 {
+            t += FREQ / 100; // 100 FPS sur la swapchain principale
+            st.push(FrameSample { pid: 42, swapchain: SC, qpc: t });
+            if i % 2 == 0 {
+                // une 2e swapchain (launcher / overlay) qui présente en même temps
+                st.push(FrameSample { pid: 42, swapchain: 0x9999, qpc: t + 10 });
+            }
+        }
+        let c = st.compute(t);
+        assert!((c.avg - 100.0).abs() < 0.5, "{c:?}");
+    }
+
+    #[test]
+    fn swapchain_recreated_switches() {
+        let mut st = FrameStats::new(FREQ, 10.0);
+        let t = feed(&mut st, &[10.0; 100]);
+        // L'ancienne swapchain s'arrête ; une nouvelle démarre 600 ms plus tard.
+        let mut t2 = t + FREQ * 6 / 10;
+        st.push(FrameSample { pid: 42, swapchain: 0x7777, qpc: t2 });
+        for _ in 0..100 {
+            t2 += FREQ / 50;
+            st.push(FrameSample { pid: 42, swapchain: 0x7777, qpc: t2 });
+        }
+        assert!((st.compute(t2).fps_now - 50.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn reset_and_pid_change() {
+        let mut st = FrameStats::new(FREQ, 10.0);
+        let t = feed(&mut st, &[10.0; 50]);
+        st.reset();
+        assert!(!st.compute(t).valid);
+        st.push(FrameSample { pid: 7, swapchain: SC, qpc: t + 100_000 });
+        assert_eq!(st.len(), 0);
+    }
+
+    #[test]
+    fn stale_detection() {
+        let mut st = FrameStats::new(FREQ, 10.0);
+        let t = feed(&mut st, &[10.0; 50]);
+        assert!(st.compute(t).valid);
+        assert!(!st.compute(t + 2 * FREQ).valid);
+    }
+
+    #[test]
+    fn history_ring() {
+        let mut h = History::<4>::new();
+        for v in 0..6 {
+            h.push(v as f32);
+        }
+        let v: Vec<f32> = h.recent(10).collect();
+        assert_eq!(v, vec![2.0, 3.0, 4.0, 5.0]);
+    }
+}

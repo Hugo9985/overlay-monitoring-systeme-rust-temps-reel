@@ -1,0 +1,50 @@
+﻿PerfOverlay — overlay de monitoring système ultra-léger (Windows 10 / 11)
+=========================================================================
+
+DÉMARRAGE
+  1. Extraire le dossier où vous voulez (ex. C:\Outils\PerfOverlay).
+  2. Lancer perfoverlay.exe. Une icône apparaît dans la zone de notification
+     (près de l'horloge) : clic droit = menu, double-clic = afficher/masquer.
+  3. Lancer un jeu : les FPS s'affichent dès que le jeu est au premier plan.
+
+FPS "N/A — droits ETW manquants" ?
+  La capture des FPS utilise ETW (comme PresentMon). Une seule fois :
+    clic droit sur outils\autoriser-fps.ps1 > "Exécuter avec PowerShell",
+    accepter l'UAC, puis fermer et rouvrir la session Windows.
+  (ou lancer perfoverlay.exe en administrateur)
+
+TEMPÉRATURE CPU "--" ?
+  Windows n'expose pas la température CPU sans pilote noyau. PerfOverlay lit
+  celle de HWiNFO (Paramètres > cocher "Shared Memory Support") ou de
+  LibreHardwareMonitor (Options > Remote Web Server > Run, port 8085) s'ils
+  tournent en arrière-plan.
+
+RACCOURCIS (modifiables dans config.toml)
+  Ctrl+Shift+F9   afficher / masquer
+  Ctrl+Shift+F10  verrouiller / déverrouiller (déverrouillé = déplaçable à la
+                  souris ; verrouillé = les clics traversent vers le jeu)
+  Ctrl+Shift+F11  preset suivant (Discret > Complet > Barre)
+  Ctrl+Shift+F12  réinitialiser les stats FPS (AVG / Min / Max / 1% Low)
+  Ctrl+Shift+PageUp / PageDown   opacité +10 % / -10 %
+
+OPACITÉ
+  Menu de l'icône > "Opacité" (overlay entier) ou "Fond" (fond seul, le
+  texte reste net). Overlay déverrouillé : molette = opacité,
+  Ctrl + molette = fond.
+
+AVG / MIN / MAX / 1% LOW
+  Menu de l'icône > "Stats FPS" : fenêtre glissante (10 s) ou "depuis le
+  dernier reset" (moyenne de toute la session, comme Afterburner).
+
+CONFIGURATION
+  config.toml (à côté de l'exe) est commenté, relu à chaud et sauvegardé
+  automatiquement. Menu de l'icône > "Ouvrir config.toml".
+  En cas de problème : perfoverlay.log (même dossier).
+
+LIMITES
+  - Plein écran EXCLUSIF "véritable" : aucune fenêtre ne peut s'afficher
+    par-dessus sans injection. Utilisez le mode "plein écran fenêtré" /
+    "borderless" (la plupart des jeux DX11/12 récents le font déjà).
+  - Jeux Vulkan / OpenGL : FPS détectés si le pilote présente via DXGI
+    (NVIDIA : Panneau de configuration > "Méthode de présentation Vulkan/OpenGL"
+    > "Préférer superposé sur la chaîne d'échange DXGI").

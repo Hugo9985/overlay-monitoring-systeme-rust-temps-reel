@@ -1,0 +1,68 @@
+# =============================================================================
+#  PerfOverlay — configuration
+#  Ce fichier est relu à chaud (modifications prises en compte en ~1 s) et
+#  réécrit automatiquement quand vous changez quelque chose depuis l'overlay
+#  (déplacement, preset, verrouillage...). Les commentaires sont conservés.
+# =============================================================================
+
+[general]
+preset = "full"            # "minimal" | "full" | "bar"
+visible = true
+locked = true               # true = verrouillé + click-through (les clics passent au jeu)
+monitor = 0                 # 0 = écran principal, 1, 2... = autres écrans
+anchor = "top-left"         # "top-left" | "top-right" | "bottom-left" | "bottom-right" | "custom"
+offset_x = 20               # position si anchor = "custom" (px depuis le coin haut-gauche de l'écran)
+offset_y = 20
+margin = 12                 # marge (px) par rapport au bord de l'écran pour les ancres
+opacity = 1.0               # opacité globale de l'overlay (0.1 à 1.0) — aussi : raccourcis, menu, molette
+render_hz = 10              # fréquence de rafraîchissement de l'affichage (1 à 60)
+metrics_interval_ms = 500    # fréquence de lecture des capteurs CPU/GPU/RAM (100 à 10000)
+topmost_reassert_ms = 2000   # ré-affirme le "toujours au premier plan" (certains jeux le volent)
+
+[fps]
+enabled = true
+window_seconds = 10.0       # AVG / Min / Max / 1% Low : fenêtre glissante de 1 à 60 s, ou 0 = depuis le dernier reset
+target_process = ""      # vide = jeu au premier plan ; sinon nom d'exe, ex. "cs2.exe"
+
+[metrics]
+frametime_graph = true
+cpu = true
+cpu_per_core = false
+cpu_temp = true               # nécessite HWiNFO ou LibreHardwareMonitor (voir [sensors])
+gpu = true
+vram = true
+ram = true
+load_graph = true             # courbes de charge CPU/GPU (mode complet)
+network = false               # ping + débit descendant / montant
+ping_host = "1.1.1.1"      # IPv4 ou nom d'hôte
+ping_interval_ms = 2000
+audio = false                 # période du périphérique audio par défaut (WASAPI)
+
+[sensors]
+provider = "auto"             # "auto" | "hwinfo" | "lhm" | "none"
+lhm_port = 8085              # port du serveur web de LibreHardwareMonitor
+cpu_temp_label = ""         # libellé exact du capteur (vide = détection auto)
+
+[hotkeys]
+# Format : "Ctrl+Shift+F9", "Alt+F10", "Win+O"... (évitez Ctrl+Alt = AltGr en AZERTY)
+toggle_visible = "Ctrl+Shift+F9"
+toggle_lock = "Ctrl+Shift+F10"
+next_preset = "Ctrl+Shift+F11"
+reset_stats = "Ctrl+Shift+F12"
+opacity_up = "Ctrl+Shift+PageUp"           # opacité +10 %
+opacity_down = "Ctrl+Shift+PageDown"       # opacité -10 %
+quit = ""                     # vide = désactivé (quitter via l'icône de la zone de notification)
+
+[theme]
+font_path = ""                # vide = Consolas (C:\Windows\Fonts\consola.ttf)
+font_size = 14.0
+background = "#0B0E14"
+background_alpha = 0.6      # opacité du fond seul (0 = texte sans fond)
+text = "#FFFFFF"
+label = "#9AA4B2"
+accent = "#4FC3F7"
+good = "#81C784"
+warn = "#FFB74D"
+bad = "#E57373"
+graph = "#4FC3F7"
+corner_radius = 4

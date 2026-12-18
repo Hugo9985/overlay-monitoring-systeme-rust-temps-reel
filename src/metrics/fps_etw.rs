@@ -1,0 +1,254 @@
+//! Capture FPS / frametime par ETW (Event Tracing for Windows), même principe
+//! que PresentMon / CapFrameX / RTSS "PresentMon mode" :
+//!
+//! - session temps réel abonnée aux fournisseurs `Microsoft-Windows-DXGI`
+//!   (D3D10/11/12, et Vulkan/OpenGL quand le pilote présente via DXGI) et
+//!   `Microsoft-Windows-D3D9` ;
+//! - on ne garde que l'événement `Present_Start` du processus cible, et on
+//!   pousse (pid, horodatage QPC) dans un ring SPSC pré-alloué ;
+//! - aucune injection dans le jeu, aucun hook : compatible anti-cheat.
+//!
+//! Droits : administrateur OU membre du groupe « Utilisateurs du journal de
+//! performances » (S-1-5-32-559). Sinon `StartTrace` renvoie ACCESS_DENIED et
+//! l'overlay affiche "FPS N/A".
+
+use crate::shared::{FpsStatus, FrameSample, Shared};
+use crate::util::wide;
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::System::Diagnostics::Etw::*;
+use windows::core::{GUID, PCWSTR, PWSTR};
+
+const SESSION_NAME: &str = "PerfOverlay-FrameCapture";
+
+/// Microsoft-Windows-DXGI
+const DXGI_PROVIDER: GUID = GUID::from_u128(0xCA11C036_0102_4A2D_A6AD_F03CFED5D3C9);
+/// Microsoft-Windows-D3D9
+const D3D9_PROVIDER: GUID = GUID::from_u128(0x783ACA0A_790E_4D7F_8451_AA850511C6B9);
+const DXGI_PRESENT_START: u16 = 42;
+const D3D9_PRESENT_START: u16 = 1;
+/// Mots-clés DXGI : Analytic (bit 63) | Events (bit 0) — comme PresentMon.
+const DXGI_KEYWORDS: u64 = 0x8000_0000_0000_0001;
+const DXGI_PRESENT_TEST: u32 = 0x1;
+const EVENT_HEADER_FLAG_32_BIT_HEADER: u16 = 0x0020;
+const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
+/// Tous les CPU écrivent dans un tampon commun : les événements arrivent dans
+/// l'ordre chronologique (sinon, un tampon par cœur = livraison dans le désordre).
+const EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING: u32 = 0x1000_0000;
+/// `FlushTimer` exprimé en millisecondes (Windows 8+).
+const EVENT_TRACE_USE_MS_FLUSH_TIMER: u32 = 0x0000_0010;
+/// Latence maximale de livraison des événements à l'overlay.
+const FLUSH_MS: u32 = 100;
+
+struct Ctx {
+    producer: rtrb::Producer<FrameSample>,
+    shared: Arc<Shared>,
+}
+
+pub struct EtwSession {
+    control: CONTROLTRACE_HANDLE,
+    name: Vec<u16>,
+    props: Vec<u64>,
+    trace: PROCESSTRACE_HANDLE,
+    thread: Option<JoinHandle<()>>,
+    /// Passe à false si `ProcessTrace` se termine (session arrêtée de l'extérieur).
+    alive: Arc<AtomicBool>,
+    ctx: *mut Ctx,
+}
+
+unsafe impl Send for EtwSession {}
+
+#[derive(Debug)]
+pub enum StartError {
+    AccessDenied,
+    Other(u32),
+}
+
+/// Prépare un EVENT_TRACE_PROPERTIES suivi du nom de session (aligné sur 8 octets).
+fn make_props(name: &[u16]) -> Vec<u64> {
+    let total = size_of::<EVENT_TRACE_PROPERTIES>() + name.len() * 2;
+    let mut buf = vec![0u64; total.div_ceil(8)];
+    let p = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+    unsafe {
+        (*p).Wnode.BufferSize = total as u32;
+        (*p).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        (*p).Wnode.ClientContext = 1; // horloge QPC
+        (*p).LogFileMode =
+            EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING | EVENT_TRACE_USE_MS_FLUSH_TIMER;
+        (*p).FlushTimer = FLUSH_MS;
+        (*p).BufferSize = 16; // Ko
+        (*p).MinimumBuffers = 8;
+        (*p).MaximumBuffers = 64; // marge large : aucun événement perdu en rafale
+        (*p).LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+    }
+    buf
+}
+
+pub fn start(producer: rtrb::Producer<FrameSample>, shared: Arc<Shared>) -> Result<EtwSession, StartError> {
+    let name = wide(SESSION_NAME);
+    let mut props = make_props(&name);
+    let mut control = CONTROLTRACE_HANDLE::default();
+
+    unsafe {
+        let mut st = StartTraceW(&mut control, PCWSTR(name.as_ptr()), props.as_mut_ptr() as *mut _);
+        if st == ERROR_ALREADY_EXISTS {
+            // Session orpheline (crash précédent) : on l'arrête puis on recommence.
+            let _ = ControlTraceW(
+                CONTROLTRACE_HANDLE::default(),
+                PCWSTR(name.as_ptr()),
+                props.as_mut_ptr() as *mut _,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+            props = make_props(&name);
+            st = StartTraceW(&mut control, PCWSTR(name.as_ptr()), props.as_mut_ptr() as *mut _);
+        }
+        if st == ERROR_ACCESS_DENIED {
+            return Err(StartError::AccessDenied);
+        }
+        if st != ERROR_SUCCESS {
+            return Err(StartError::Other(st.0));
+        }
+
+        let enable = |guid: &GUID, keywords: u64| -> WIN32_ERROR {
+            EnableTraceEx2(
+                control,
+                guid,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
+                TRACE_LEVEL_INFORMATION as u8,
+                keywords,
+                0,
+                0,
+                None,
+            )
+        };
+        let e1 = enable(&DXGI_PROVIDER, DXGI_KEYWORDS);
+        let e2 = enable(&D3D9_PROVIDER, 0);
+        if e1 != ERROR_SUCCESS {
+            crate::log_warn!("ETW: activation DXGI échouée ({})", e1.0);
+        }
+        if e2 != ERROR_SUCCESS {
+            crate::log_warn!("ETW: activation D3D9 échouée ({})", e2.0);
+        }
+
+        let ctx = Box::into_raw(Box::new(Ctx { producer, shared }));
+        let mut logfile = EVENT_TRACE_LOGFILEW {
+            LoggerName: PWSTR(name.as_ptr() as *mut u16),
+            Context: ctx as *mut c_void,
+            ..Default::default()
+        };
+        logfile.Anonymous1.ProcessTraceMode =
+            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+        logfile.Anonymous2.EventRecordCallback = Some(on_event);
+
+        let trace = OpenTraceW(&mut logfile);
+        if trace.Value == INVALID_PROCESSTRACE_HANDLE {
+            let _ = ControlTraceW(control, PCWSTR::null(), props.as_mut_ptr() as *mut _, EVENT_TRACE_CONTROL_STOP);
+            drop(Box::from_raw(ctx));
+            return Err(StartError::Other(windows::Win32::Foundation::GetLastError().0));
+        }
+
+        let trace_copy = trace.Value;
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_thread = alive.clone();
+        let thread = std::thread::Builder::new()
+            .name("etw".into())
+            .spawn(move || {
+                let h = PROCESSTRACE_HANDLE { Value: trace_copy };
+                let _ = ProcessTrace(&[h], None, None);
+                alive_thread.store(false, Ordering::Release);
+            })
+            .ok();
+
+        crate::log_info!("ETW: session « {SESSION_NAME} » démarrée");
+        Ok(EtwSession { control, name, props, trace, thread, alive, ctx })
+    }
+}
+
+/// Appelé par `ProcessTrace` sur le thread ETW, pour chaque événement.
+/// Chemin chaud : quelques comparaisons, aucune allocation.
+unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
+    let rec = unsafe { &*rec };
+    let h = &rec.EventHeader;
+    let id = h.EventDescriptor.Id;
+    let is_dxgi = id == DXGI_PRESENT_START && h.ProviderId == DXGI_PROVIDER;
+    let is_d3d9 = id == D3D9_PRESENT_START && h.ProviderId == D3D9_PROVIDER;
+    if !(is_dxgi || is_d3d9) || rec.UserContext.is_null() {
+        return;
+    }
+    let ctx = unsafe { &mut *(rec.UserContext as *mut Ctx) };
+    let pid = h.ProcessId;
+    if pid == 0 || pid != ctx.shared.target_pid.load(Ordering::Relaxed) {
+        return;
+    }
+    // Payload (DXGI et D3D9) : [pointeur swapchain][Flags u32]...
+    let ptr_size = if h.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 { 4 } else { 8 };
+    let mut swapchain = 0u64;
+    if rec.UserDataLength as usize >= ptr_size + 4 && !rec.UserData.is_null() {
+        let data = rec.UserData as *const u8;
+        swapchain = unsafe {
+            if ptr_size == 8 {
+                std::ptr::read_unaligned(data as *const u64)
+            } else {
+                std::ptr::read_unaligned(data as *const u32) as u64
+            }
+        };
+        // Present "TEST" = sonde d'occlusion, ne produit pas d'image.
+        let flags = unsafe { std::ptr::read_unaligned(data.add(ptr_size) as *const u32) };
+        if is_dxgi && flags & DXGI_PRESENT_TEST != 0 {
+            return;
+        }
+    }
+    let _ = ctx.producer.push(FrameSample { pid, swapchain, qpc: h.TimeStamp });
+}
+
+impl EtwSession {
+    /// false si la session s'est arrêtée toute seule (à relancer).
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for EtwSession {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ControlTraceW(
+                self.control,
+                PCWSTR(self.name.as_ptr()),
+                self.props.as_mut_ptr() as *mut _,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+            let _ = CloseTrace(self.trace);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        unsafe { drop(Box::from_raw(self.ctx)) };
+        crate::log_info!("ETW: session arrêtée");
+    }
+}
+
+/// Démarre la capture et met à jour le statut partagé.
+pub fn start_with_status(producer: rtrb::Producer<FrameSample>, shared: &Arc<Shared>) -> Option<EtwSession> {
+    match start(producer, shared.clone()) {
+        Ok(s) => {
+            shared.set_fps_status(FpsStatus::Running);
+            Some(s)
+        }
+        Err(StartError::AccessDenied) => {
+            crate::log_warn!(
+                "ETW: accès refusé. Ajoutez votre compte au groupe « Utilisateurs du journal de performances » \
+                 (S-1-5-32-559) puis rouvrez la session Windows, ou lancez en administrateur."
+            );
+            shared.set_fps_status(FpsStatus::AccessDenied);
+            None
+        }
+        Err(StartError::Other(code)) => {
+            crate::log_error!("ETW: échec du démarrage (code {code})");
+            shared.set_fps_status(FpsStatus::Error);
+            None
+        }
+    }
+}
