@@ -5,7 +5,8 @@
 //! - AVG         = nb_frames / durée totale (moyenne pondérée par le temps)
 //! - Min / Max   = 1000 / frametime max, 1000 / frametime min
 //! - 1% Low      = 1000 / moyenne des 1 % de frametimes les plus longs
-//! - FPS instant = frames des 500 dernières ms / durée réelle
+//! - FPS instant = images de la dernière seconde / leur durée réelle (mêmes
+//!   horodatages QPC du Present ; ni EMA ni 1/dt d'une seule image)
 //!
 //! Deux modes pour AVG / Min / Max / 1% Low (`[fps] window_seconds`) :
 //! - fenêtre glissante de N secondes (N > 0) ;
@@ -17,8 +18,10 @@ use crate::shared::{FRAME_RING_CAPACITY, FrameSample};
 
 /// Au-delà, on considère une pause (alt-tab, chargement) : l'écart est ignoré.
 const MAX_FRAMETIME_MS: f64 = 1000.0;
-/// Fenêtre de calcul des FPS "instantanés".
-const INSTANT_WINDOW_MS: f64 = 500.0;
+/// Fenêtre de calcul des FPS "instantanés" : 1 s, comme les compteurs intégrés
+/// aux jeux et RTSS. Une fenêtre plus courte fait varier l'affichage avec le
+/// rythme irrégulier des Present côté CPU (rafales quand la file se vide).
+const INSTANT_WINDOW_MS: f64 = 1000.0;
 /// Sans nouveau Present depuis ce délai, les FPS sont considérés inactifs.
 const STALE_MS: f64 = 1500.0;
 /// Une autre swapchain du jeu devient la référence si la principale est muette
@@ -574,6 +577,22 @@ mod tests {
         assert!((c.fps_now - 60.0).abs() < 0.5);
         assert!((c.low1 - 60.0).abs() < 0.1);
         assert!((c.frametime_ms - 16.667).abs() < 0.01);
+    }
+
+    #[test]
+    fn bursty_presents_give_stable_instant_fps() {
+        // 60 FPS réels, mais Present en rafales côté CPU (file d'images) :
+        // 1 ms, 1 ms, 48 ms... Le chiffre affiché doit rester ~60 à chaque instant.
+        let mut st = FrameStats::new(FREQ, 10.0);
+        let mut t = feed(&mut st, &[1000.0 / 60.0; 120]);
+        for _ in 0..200 {
+            t = feed_from(&mut st, t, &[1.0, 1.0, 48.0]);
+            let c = st.compute(t);
+            assert!((c.fps_now - 60.0).abs() < 3.5, "{c:?}");
+        }
+        // Les vraies valeurs brutes restent dans le ring (Min / Max non lissés).
+        let c = st.compute(t);
+        assert!(c.max > 900.0 && c.min < 21.0, "{c:?}");
     }
 
     #[test]

@@ -58,6 +58,9 @@ const ETW_SILENT: Duration = Duration::from_secs(15);
 const ETW_SILENT_COOLDOWN: Duration = Duration::from_secs(60);
 const ETW_LOST_CHECK: Duration = Duration::from_secs(30);
 const DEBUG_EVERY: Duration = Duration::from_secs(10);
+/// Cadence de mise à jour des CHIFFRES FPS / frametime (4 fois par seconde,
+/// comme RTSS) : lisibles, sans scintillement. Le graphe reste à `render_hz`.
+const FPS_TEXT_PERIOD: Duration = Duration::from_millis(250);
 /// Écart anormal entre deux ticks : signalé dans le journal (diagnostic).
 const TICK_STALL: Duration = Duration::from_secs(2);
 /// Tolérance : un WM_TIMER (secours) arrivé un peu en avance compte quand même.
@@ -234,6 +237,9 @@ pub struct App {
     ticks_at_debug: u64,
     max_tick_gap: Duration,
     closed: bool,
+    /// Valeurs FPS affichées (mises à jour tous les FPS_TEXT_PERIOD).
+    fps_shown: crate::stats::Computed,
+    fps_text_due: Instant,
     /// Échelle du graphe frametime (ms), lissée pour éviter les sauts.
     ft_scale: f32,
     /// Dernière fenêtre glissante choisie (restaurée en quittant le mode cumulatif).
@@ -464,6 +470,13 @@ impl App {
             if got > 0 || c.valid != self.last_valid {
                 self.dirty = true;
             }
+            // Chiffres affichés : rafraîchis tous les 250 ms, ou tout de suite
+            // si la mesure devient valide / invalide (jamais de valeur périmée).
+            let now = Instant::now();
+            if c.valid != self.fps_shown.valid || now >= self.fps_text_due {
+                self.fps_shown = c;
+                self.fps_text_due = now + FPS_TEXT_PERIOD;
+            }
             if c.valid {
                 self.last_fps_valid_at = Some(Instant::now());
             }
@@ -551,6 +564,17 @@ impl App {
             self.max_tick_gap.as_millis()
         );
         self.ticks_at_debug = self.ticks;
+        if let Some(e) = self.etw.as_ref() {
+            let (c, start_only) = e.present_counts();
+            crate::log_info!(
+                "[debug] Present: {} images comptées, {} sans image (échec/réessai/occlusion), {} imbriqués ignorés, {} Stop perdus{}",
+                c.frames,
+                c.failed,
+                c.nested,
+                c.lost_stop,
+                if start_only { " — MODE REPLI Present_Start seul" } else { "" }
+            );
+        }
         self.max_tick_gap = Duration::ZERO;
         let etw = self
             .etw
@@ -636,7 +660,7 @@ impl App {
                 theme: &self.theme,
                 fonts: &self.fonts,
                 scale: self.scale,
-                fps: self.stats.cur,
+                fps: self.fps_shown,
                 fps_status: self.shared.fps_status(),
                 snap: &self.snap,
                 ping_ms: self.shared.ping_ms(),
@@ -847,6 +871,7 @@ impl App {
             }
             MenuAction::ResetStats => {
                 self.stats.reset();
+                self.fps_text_due = Instant::now();
                 self.dirty = true;
                 return Post::None;
             }
@@ -1176,6 +1201,8 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
         ticks_at_debug: 0,
         max_tick_gap: Duration::ZERO,
         closed: false,
+        fps_shown: Default::default(),
+        fps_text_due: Instant::now(),
         ft_scale: 33.3,
         cpu_hist: History::new(),
         gpu_hist: History::new(),

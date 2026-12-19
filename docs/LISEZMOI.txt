@@ -46,6 +46,8 @@ CONFIGURATION
   lire perfoverlay.log (état de chaque sonde toutes les 10 s).
   Overlay qui ne se rafraîchit qu'en appuyant sur un raccourci : corrigé
   en v0.5.1 (le journal indique les rafraîchissements/s réels).
+  FPS qui sautent (60 <-> 120) alors que le jeu est stable : corrigé en
+  v0.5.2 (les Present ratés, réessayés ou imbriqués ne comptent plus).
   Une valeur invalide reprend sa valeur par défaut (les autres sont gardées) ;
   un fichier illisible est copié en config.toml.bak avant d'être réécrit.
 

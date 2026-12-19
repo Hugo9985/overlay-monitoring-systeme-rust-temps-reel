@@ -11,7 +11,7 @@ Il affiche FPS, frametime, CPU, GPU, RAM, VRAM, réseau et audio par-dessus le j
 
 | Métrique | Source | Droits |
 |---|---|---|
-| FPS instantanés, AVG, Min, Max, 1 % Low, frametime (+ graphe) | ETW `Microsoft-Windows-DXGI` / `D3D9`, événement `Present_Start` (même principe que PresentMon) | admin **ou** groupe *Utilisateurs du journal de performances* |
+| FPS instantanés, AVG, Min, Max, 1 % Low, frametime (+ graphe) | ETW `Microsoft-Windows-DXGI` / `D3D9`, événements `Present_Start` / `Present_Stop` appariés (même principe que PresentMon) | admin **ou** groupe *Utilisateurs du journal de performances* |
 | Charge CPU globale et par cœur, fréquence effective | PDH `Processor Information` (comme le Gestionnaire des tâches) | aucun |
 | Température CPU | HWiNFO (mémoire partagée) ou LibreHardwareMonitor (serveur web local) s'ils tournent | aucun pour PerfOverlay |
 | GPU NVIDIA : charge, température, fréquence, VRAM | NVML (`nvml.dll` du pilote, chargée dynamiquement) | aucun |
@@ -83,8 +83,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build_zip.ps1
 Le script lance les tests, compile en release (`opt-level=3`, `lto`, `codegen-units=1`, `strip`, `panic=abort`) puis produit :
 
 ```
-dist\PerfOverlay-v0.5.1-win64.zip         (dossier PerfOverlay\ : perfoverlay.exe, config.toml, LISEZMOI.txt, outils\autoriser-fps.ps1)
-dist\PerfOverlay-v0.5.1-win64.zip.sha256
+dist\PerfOverlay-v0.5.2-win64.zip         (dossier PerfOverlay\ : perfoverlay.exe, config.toml, LISEZMOI.txt, outils\autoriser-fps.ps1)
+dist\PerfOverlay-v0.5.2-win64.zip.sha256
 ```
 
 La CI GitHub Actions (`.github/workflows/build.yml`) fait la même chose sur `windows-latest`. Elle publie aussi une Release quand on pousse un tag `v*`.
@@ -122,6 +122,7 @@ Leviers si besoin : baisser `render_hz` (5 suffit en mode Discret), monter `metr
 | `FPS: aucun rendu détecté` | Le jeu n'est pas au premier plan, est en pause ou minimisé ; ou c'est un jeu Vulkan/OpenGL qui ne présente pas via DXGI. NVIDIA : *Méthode de présentation Vulkan/OpenGL → Préférer superposé sur DXGI*. Sinon, forcer `target_process = "jeu.exe"`. |
 | Valeurs figées au bout d'un moment (≤ v0.4.0) | Corrigé en v0.5.0, voir *Robustesse* plus bas. Chaque sonde tourne dans son thread, sous chien de garde : une valeur qui n'est plus mesurée s'affiche `--` au lieu de rester figée, et la sonde se réinitialise seule. Pour enquêter : `debug_log = true`, puis lire `perfoverlay.log`. |
 | FPS absents ou faux avec un launcher (Hytale…) | Depuis la v0.5.0, l'overlay mesure le processus qui dessine vraiment : la fenêtre au premier plan, ou un de ses processus enfants. Sinon, forcer `target_process = "NomDuJeu.exe"` (nom visible dans le Gestionnaire des tâches, onglet *Détails*). |
+| FPS qui sautent (ex. 60 ↔ 120) alors que le compteur du jeu est stable (≤ v0.5.1) | Corrigé en v0.5.2. Chaque appel `Present()` était compté comme une image, y compris ceux qui échouent puis sont réessayés aussitôt (`DO_NOT_WAIT` → `WAS_STILL_DRAWING`), ceux qui n'affichent rien (fenêtre occultée, changement de mode) et ceux qu'un runtime appelle depuis un autre (D3D9 → DXGI, OpenGL/Vulkan via DXGI). Une image n'est maintenant comptée qu'au `Present_Stop` réussi du `Present` le plus externe. Les FPS instantanés portent sur la dernière seconde et les chiffres sont rafraîchis 4 fois par seconde. Avec `debug_log = true`, le journal compte les Present écartés. |
 | Overlay figé, ne se met à jour qu'en appuyant sur un raccourci (≤ v0.5.0) | Corrigé en v0.5.1. Le rendu dépendait uniquement de `WM_TIMER`, message de plus basse priorité que Windows peut retarder pour un processus en arrière-plan (bridage d'énergie / EcoQoS de Windows 11) ; un raccourci, lui, redessine directement. Le rendu est maintenant cadencé par la boucle principale, le processus est exclu du bridage, et chaque mise à jour fixe explicitement position et taille. Avec `debug_log = true`, le journal indique les ticks/s réels. |
 | Min / 1 % Low qui s'effondrent après un Alt-Tab (≤ v0.3.0) | Corrigé en v0.4.0 : le temps passé hors du jeu n'est plus compté comme une image. Un Alt-Tab bref (moins de 2 s sur une autre application qui affiche des images) ne remet plus AVG / Min / Max / 1 % Low à zéro. |
 | Overlay invisible en jeu | Plein écran exclusif « véritable » : passer le jeu en *fenêtré sans bordure*. En borderless, l'overlay se remet au premier plan dès que le jeu prend le focus. |
