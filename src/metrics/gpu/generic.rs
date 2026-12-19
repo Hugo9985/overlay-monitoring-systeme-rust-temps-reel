@@ -8,7 +8,7 @@
 //!   Disponible si le pilote l'expose (WDDM 2.4+), sinon "--".
 
 use crate::metrics::pdh::{ArrayBuf, Counter, Query};
-use crate::shared::Snapshot;
+use crate::shared::{NA, Snapshot};
 use crate::util::{find_ascii_ci, parse_u32_utf16};
 use windows::Wdk::Graphics::Direct3D::*;
 use windows::Win32::Foundation::LUID;
@@ -66,9 +66,13 @@ impl Generic {
         })
     }
 
-    pub fn sample(&mut self, s: &mut Snapshot) {
+    pub fn sample(&mut self, s: &mut Snapshot) -> Result<(), &'static str> {
         let tag = &self.luid_tag[..self.luid_len];
-        if self.q.as_ref().is_some_and(|q| q.collect()) {
+        let pdh_ok = self.q.as_ref().is_some_and(|q| q.collect());
+        if !pdh_ok {
+            s.gpu_usage = NA;
+            s.vram_used_gb = NA;
+        } else {
             if let Some(c) = self.engines {
                 let mut per_engine = [0.0f64; MAX_ENGINES];
                 self.buf.read(c, |name, v| {
@@ -98,6 +102,9 @@ impl Generic {
             }
         }
 
+        // Jamais d'ancienne valeur : une lecture ratée donne "--".
+        s.gpu_temp_c = NA;
+        s.gpu_clock_mhz = NA;
         if self.kmt_adapter != 0 {
             let mut perf = D3DKMT_ADAPTER_PERFDATA::default();
             if query(self.kmt_adapter, KMTQAITYPE_ADAPTERPERFDATA, &mut perf) && perf.Temperature > 0 {
@@ -108,6 +115,8 @@ impl Generic {
                 s.gpu_clock_mhz = (node.Frequency / 1_000_000) as f32;
             }
         }
+        // Requête PDH présente mais en échec : à recréer (adaptateur réinitialisé).
+        if self.q.is_some() && !pdh_ok { Err("PDH GPU: collecte impossible") } else { Ok(()) }
     }
 }
 

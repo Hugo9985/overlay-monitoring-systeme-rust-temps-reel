@@ -131,9 +131,10 @@ impl Cumul {
     }
 }
 
-/// Activité récente d'une swapchain : nombre de Present sur ~1 s (2 seaux de 500 ms).
+/// Activité récente d'une source (swapchain, ou processus côté UI) : nombre
+/// de Present sur ~1 s (2 seaux de 500 ms).
 #[derive(Clone, Copy, Default)]
-struct ScActivity {
+pub struct ScActivity {
     id: u64,
     last_qpc: i64,
     bucket_start: i64,
@@ -142,7 +143,18 @@ struct ScActivity {
 }
 
 impl ScActivity {
-    fn hit(&mut self, qpc: i64, bucket: i64) {
+    pub fn new(id: u64, qpc: i64) -> Self {
+        Self { id, bucket_start: qpc, ..Default::default() }
+    }
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    /// 0 = case jamais utilisée.
+    pub fn last_qpc(&self) -> i64 {
+        self.last_qpc
+    }
+
+    pub fn hit(&mut self, qpc: i64, bucket: i64) {
         let elapsed = qpc - self.bucket_start;
         if elapsed >= bucket {
             self.prev = if elapsed < 2 * bucket { self.cur } else { 0 };
@@ -153,7 +165,7 @@ impl ScActivity {
         self.last_qpc = qpc;
     }
 
-    fn score(&self, now: i64, bucket: i64) -> u32 {
+    pub fn score(&self, now: i64, bucket: i64) -> u32 {
         let age = now - self.bucket_start;
         if age >= 2 * bucket {
             0
@@ -318,7 +330,7 @@ impl FrameStats {
             None => {
                 // Remplace la swapchain la moins récemment active.
                 let i = (0..SC_SLOTS).min_by_key(|&i| self.activity[i].last_qpc).unwrap_or(0);
-                self.activity[i] = ScActivity { id: s.swapchain, bucket_start: s.qpc, ..Default::default() };
+                self.activity[i] = ScActivity::new(s.swapchain, s.qpc);
                 i
             }
         };
@@ -421,6 +433,79 @@ impl FrameStats {
             frames: self.len as u32,
         };
         self.cur
+    }
+}
+
+/// Processus suivis pour choisir celui qui dessine.
+const PID_SLOTS: usize = 32;
+/// Un processus de la famille (enfant d'un launcher) doit présenter au moins
+/// autant d'images sur ~1 s pour être retenu à la place de la fenêtre.
+const MIN_RENDER_SCORE: u32 = 10;
+
+/// Choisit le processus dont on compte les images, parmi les candidats
+/// (fenêtre au premier plan + sa famille, ou toutes les instances de
+/// `target_process`) : celui qui présente réellement. Cas des launchers
+/// (Hytale...) et des jeux dont la fenêtre n'appartient pas au processus qui
+/// dessine. Table fixe, aucune allocation.
+pub struct RenderPicker {
+    slots: [ScActivity; PID_SLOTS],
+    bucket: i64,
+    current: u32,
+}
+
+impl RenderPicker {
+    pub fn new(qpc_freq: i64) -> Self {
+        Self { slots: [ScActivity::default(); PID_SLOTS], bucket: (qpc_freq.max(2)) / 2, current: 0 }
+    }
+
+    /// Un Present du processus `pid` (n'importe lequel, vu par ETW).
+    pub fn observe(&mut self, pid: u32, qpc: i64) {
+        let id = pid as u64;
+        let i = match self.slots.iter().position(|a| a.id() == id && a.last_qpc() != 0) {
+            Some(i) => i,
+            None => {
+                let i = (0..PID_SLOTS).min_by_key(|&i| self.slots[i].last_qpc()).unwrap_or(0);
+                self.slots[i] = ScActivity::new(id, qpc);
+                i
+            }
+        };
+        self.slots[i].hit(qpc, self.bucket);
+    }
+
+    /// Present sur ~1 s.
+    fn score(&self, pid: u32, now: i64) -> u32 {
+        if pid == 0 {
+            return 0;
+        }
+        self.slots.iter().find(|a| a.id() == pid as u64 && a.last_qpc() != 0).map_or(0, |a| a.score(now, self.bucket))
+    }
+
+    /// `candidates[0]` = cible principale ; les suivants (0 = vide) ne sont
+    /// retenus que s'ils présentent nettement. Hystérésis : pas de va-et-vient
+    /// entre deux processus actifs.
+    pub fn choose(&mut self, candidates: &[u32], now: i64) -> u32 {
+        let Some(&primary) = candidates.first() else { return self.current };
+        if primary == 0 {
+            return self.current; // pas encore de cible : on garde
+        }
+        let mut best = primary;
+        let mut best_score = self.score(primary, now);
+        for &p in &candidates[1..] {
+            let sc = self.score(p, now);
+            if p != 0 && sc >= MIN_RENDER_SCORE && sc > best_score {
+                best = p;
+                best_score = sc;
+            }
+        }
+        let cur = self.current;
+        if cur != best && cur != 0 && candidates.contains(&cur) {
+            let sc = self.score(cur, now);
+            if sc > 0 && sc * 2 >= best_score {
+                return cur;
+            }
+        }
+        self.current = best;
+        best
     }
 }
 
@@ -669,6 +754,51 @@ mod tests {
         let t = feed(&mut st, &[0.01; 500]); // 100 000 FPS
         let c = st.compute(t);
         assert!(c.valid && c.fps_now <= FPS_DISPLAY_MAX && c.max <= FPS_DISPLAY_MAX && c.avg.is_finite());
+    }
+
+    /// Launcher (fenêtre au premier plan, ne dessine presque rien) dont
+    /// l'enfant (le jeu) présente à 120 FPS : c'est l'enfant qui est mesuré.
+    #[test]
+    fn picker_follows_rendering_child_of_launcher() {
+        const LAUNCHER: u32 = 100;
+        const GAME: u32 = 200;
+        let mut pk = RenderPicker::new(FREQ);
+        let mut t = 1_000_000i64;
+        let cands = [LAUNCHER, GAME, 0, 0];
+        for i in 0..240 {
+            t += FREQ / 120;
+            pk.observe(GAME, t);
+            if i % 60 == 0 {
+                pk.observe(LAUNCHER, t + 1); // 2 FPS
+            }
+        }
+        assert_eq!(pk.choose(&cands, t), GAME);
+        // Le jeu se ferme : retour à la fenêtre au premier plan.
+        let later = t + 3 * FREQ;
+        pk.observe(LAUNCHER, later);
+        assert_eq!(pk.choose(&cands, later), LAUNCHER);
+        // Un enfant qui présente peu (< 10/s) ne vole pas la cible.
+        let mut t2 = later;
+        for _ in 0..5 {
+            t2 += FREQ / 5;
+            pk.observe(GAME, t2);
+        }
+        assert_eq!(pk.choose(&cands, t2), LAUNCHER);
+    }
+
+    /// La fenêtre au premier plan qui dessine elle-même reste prioritaire.
+    #[test]
+    fn picker_prefers_foreground_when_it_renders() {
+        let mut pk = RenderPicker::new(FREQ);
+        let mut t = 1_000_000i64;
+        for _ in 0..120 {
+            t += FREQ / 60;
+            pk.observe(1, t);
+            pk.observe(2, t + 1); // enfant aussi actif (ex. navigateur intégré)
+        }
+        assert_eq!(pk.choose(&[1, 2], t), 1);
+        // Processus fermé (plus candidat) : on ne reste pas accroché.
+        assert_eq!(pk.choose(&[3, 0], t), 3);
     }
 
     #[test]

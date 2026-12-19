@@ -123,6 +123,8 @@ pub struct General {
     pub render_hz: u32,
     pub metrics_interval_ms: u32,
     pub topmost_reassert_ms: u32,
+    /// Journal détaillé : état de chaque sonde, d'ETW et du rendu toutes les 10 s.
+    pub debug_log: bool,
 }
 
 impl Default for General {
@@ -139,6 +141,7 @@ impl Default for General {
             render_hz: 10,
             metrics_interval_ms: 500,
             topmost_reassert_ms: 2000,
+            debug_log: false,
         }
     }
 }
@@ -379,6 +382,7 @@ margin = {margin}                 # marge (px) par rapport au bord de l'écran p
 render_hz = {render_hz}              # fréquence de rafraîchissement de l'affichage (1 à 60)
 metrics_interval_ms = {metrics_interval_ms}    # fréquence de lecture des capteurs CPU/GPU/RAM (100 à 10000)
 topmost_reassert_ms = {topmost_reassert_ms}   # ré-affirme le "toujours au premier plan" (certains jeux le volent)
+debug_log = {debug_log}           # true : perfoverlay.log détaille toutes les 10 s l'état des sondes, d'ETW et du rendu
 
 [fps]
 enabled = {fps_enabled}
@@ -439,6 +443,7 @@ corner_radius = {corner_radius}
             render_hz = g.render_hz,
             metrics_interval_ms = g.metrics_interval_ms,
             topmost_reassert_ms = g.topmost_reassert_ms,
+            debug_log = g.debug_log,
             fps_enabled = f.enabled,
             window_seconds = fl(f.window_seconds),
             target_process = q(&f.target_process),

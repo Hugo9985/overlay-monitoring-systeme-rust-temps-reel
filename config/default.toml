@@ -17,6 +17,7 @@ margin = 12                 # marge (px) par rapport au bord de l'écran pour le
 render_hz = 10              # fréquence de rafraîchissement de l'affichage (1 à 60)
 metrics_interval_ms = 500    # fréquence de lecture des capteurs CPU/GPU/RAM (100 à 10000)
 topmost_reassert_ms = 2000   # ré-affirme le "toujours au premier plan" (certains jeux le volent)
+debug_log = false           # true : perfoverlay.log détaille toutes les 10 s l'état des sondes, d'ETW et du rendu
 
 [fps]
 enabled = true

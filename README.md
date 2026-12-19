@@ -63,7 +63,7 @@ Ils sont configurables dans `config.toml`, avec la syntaxe `"Ctrl+Shift+F9"`, `"
 
 Le fichier `config.toml` est commenté. Il est **relu à chaud** (environ 1 s après l'enregistrement) et **sauvegardé automatiquement** quand on déplace l'overlay ou qu'on change de preset. La version par défaut est [`config/default.toml`](config/default.toml). Principales clés :
 
-- `[general]` : `preset`, `locked`, `monitor` (0 = principal), `anchor` (`top-left`, `top-right`, `bottom-left`, `bottom-right` ou `custom`), `render_hz` (rafraîchissement de l'affichage), `metrics_interval_ms` (lecture des capteurs, indépendante du rendu) ;
+- `[general]` : `preset`, `locked`, `monitor` (0 = principal), `anchor` (`top-left`, `top-right`, `bottom-left`, `bottom-right` ou `custom`), `render_hz` (rafraîchissement de l'affichage), `metrics_interval_ms` (lecture des capteurs, indépendante du rendu), `debug_log` (journal détaillé : état des sondes, d'ETW et du rendu toutes les 10 s) ;
 - `[fps]` : `window_seconds` (fenêtre glissante des stats), `target_process` (vide = jeu au premier plan) ;
 - `[metrics]` : chaque métrique s'active ou se désactive, avec en plus `ping_host` ;
 - `[theme]` : police, taille, couleurs `#RRGGBB`, opacité du fond (`background_alpha`), arrondi.
@@ -83,8 +83,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build_zip.ps1
 Le script lance les tests, compile en release (`opt-level=3`, `lto`, `codegen-units=1`, `strip`, `panic=abort`) puis produit :
 
 ```
-dist\PerfOverlay-v0.4.0-win64.zip         (dossier PerfOverlay\ : perfoverlay.exe, config.toml, LISEZMOI.txt, outils\autoriser-fps.ps1)
-dist\PerfOverlay-v0.4.0-win64.zip.sha256
+dist\PerfOverlay-v0.5.0-win64.zip         (dossier PerfOverlay\ : perfoverlay.exe, config.toml, LISEZMOI.txt, outils\autoriser-fps.ps1)
+dist\PerfOverlay-v0.5.0-win64.zip.sha256
 ```
 
 La CI GitHub Actions (`.github/workflows/build.yml`) fait la même chose sur `windows-latest`. Elle publie aussi une Release quand on pousse un tag `v*`.
@@ -120,6 +120,8 @@ Leviers si besoin : baisser `render_hz` (5 suffit en mode Discret), monter `metr
 | FPS qui ne bougent plus ou AVG faux (v0.1.0) | Corrigé en v0.2.0. Les événements ETW arrivaient dans le désordre (un tampon par cœur CPU) et par paquets d'1 s, ce qui faisait perdre des images. Ils sont maintenant livrés dans l'ordre toutes les 100 ms. |
 | FPS bloqués après une pause du jeu (v0.2.0) | Corrigé en v0.3.0. Beaucoup de jeux affichent le menu pause sur une seconde swapchain ; l'overlay restait accroché à celle-ci après la reprise. Il suit maintenant la swapchain la plus active du jeu (bascule en moins d'une seconde). Si `target_process` est vide, revenez bien sur la fenêtre du jeu (premier plan). |
 | `FPS: aucun rendu détecté` | Le jeu n'est pas au premier plan, est en pause ou minimisé ; ou c'est un jeu Vulkan/OpenGL qui ne présente pas via DXGI. NVIDIA : *Méthode de présentation Vulkan/OpenGL → Préférer superposé sur DXGI*. Sinon, forcer `target_process = "jeu.exe"`. |
+| Valeurs figées au bout d'un moment (≤ v0.4.0) | Corrigé en v0.5.0, voir *Robustesse* plus bas. Chaque sonde tourne dans son thread, sous chien de garde : une valeur qui n'est plus mesurée s'affiche `--` au lieu de rester figée, et la sonde se réinitialise seule. Pour enquêter : `debug_log = true`, puis lire `perfoverlay.log`. |
+| FPS absents ou faux avec un launcher (Hytale…) | Depuis la v0.5.0, l'overlay mesure le processus qui dessine vraiment : la fenêtre au premier plan, ou un de ses processus enfants. Sinon, forcer `target_process = "NomDuJeu.exe"` (nom visible dans le Gestionnaire des tâches, onglet *Détails*). |
 | Min / 1 % Low qui s'effondrent après un Alt-Tab (≤ v0.3.0) | Corrigé en v0.4.0 : le temps passé hors du jeu n'est plus compté comme une image. Un Alt-Tab bref (moins de 2 s sur une autre application qui affiche des images) ne remet plus AVG / Min / Max / 1 % Low à zéro. |
 | Overlay invisible en jeu | Plein écran exclusif « véritable » : passer le jeu en *fenêtré sans bordure*. En borderless, l'overlay se remet au premier plan dès que le jeu prend le focus. |
 | Réglages perdus / `config.toml.bak` apparu | `config.toml` contenait une erreur. Depuis la v0.4.0, seules les valeurs invalides reprennent leur valeur par défaut (voir `perfoverlay.log`). Si le fichier est illisible, l'original est copié en `config.toml.bak` avant d'être réécrit. |
@@ -141,11 +143,13 @@ src/
 ├─ tray.rs            icône + menu de la zone de notification
 ├─ config.rs          serde/TOML, validation, gabarit commenté, sauvegarde atomique
 ├─ shared.rs          Snapshot (Copy, taille fixe), FrameSample, atomiques partagés
-├─ stats.rs           fenêtre glissante AVG/Min/Max/1% Low, sans allocation
+├─ stats.rs           fenêtre glissante AVG/Min/Max/1% Low, choix du processus qui dessine, sans allocation
+├─ watchdog.rs        sondes isolées + chien de garde (blocage, erreurs, valeurs périmées), testé
 ├─ parse.rs           raccourcis, couleurs, JSON LHM (portable, testé)
 ├─ util.rs            UTF-16, QPC
 ├─ metrics/
-│  ├─ mod.rs          thread collecteur, processus cible, surveillance de config.toml
+│  ├─ mod.rs          collecteur-superviseur (aucun appel bloquant), processus cible + famille, config.toml
+│  ├─ probe.rs        sondes CPU / GPU / température / réseau / audio, une par thread
 │  ├─ fps_etw.rs      session ETW temps réel (consommateur natif, sans dépendance)
 │  ├─ cpu.rs  memory.rs  pdh.rs
 │  ├─ gpu/{mod,nvml,generic}.rs
@@ -164,7 +168,17 @@ src/
 
 **Capture FPS.** La session ETW utilise un tampon commun à tous les cœurs (`EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING`) : les événements arrivent dans l'ordre chronologique. Un *flush* toutes les 100 ms (`EVENT_TRACE_USE_MS_FLUSH_TIMER`) limite la latence. Seule la swapchain principale du jeu est comptée : les fenêtres secondaires (launcher, overlay intégré) ne doublent pas les FPS. Si la session est arrêtée par un autre outil, un chien de garde la relance.
 
-**Threads.** Le thread *UI* dort sur `GetMessageW` et se réveille via un timer à `render_hz`. Le *collecteur* publie un `Snapshot` par triple buffer, sans verrou. Le thread *ETW* pousse les `Present()` du jeu dans un ring SPSC `rtrb` de 16 384 entrées, pré-alloué. Le thread *ping* est isolé, car `IcmpSendEcho` est bloquant.
+**Threads.** Le thread *UI* dort sur `GetMessageW` et se réveille via un timer à `render_hz`. Le *collecteur* supervise les sondes (une par thread) et publie un `Snapshot` par triple buffer, sans verrou. Le thread *ETW* pousse les `Present()` de tous les processus dans un ring SPSC `rtrb` de 16 384 entrées, pré-alloué. Le thread *ping* est isolé, car `IcmpSendEcho` est bloquant.
+
+**Robustesse (v0.5.0).** Aucune valeur ne peut rester figée sans le signaler :
+- *Sondes isolées.* CPU, GPU, température, réseau et audio mesurent chacun dans leur propre thread. Le collecteur ne fait plus qu'assembler leurs résultats, il ne fait aucun appel bloquant.
+- *Appel bloqué.* Un appel bloqué plus de 8 s (NVML pendant un reset du pilote, WASAPI pendant un changement de casque, PDH, LibreHardwareMonitor) fait abandonner le thread, et une sonde neuve démarre. Au-delà de 3 blocages en 10 min, la sonde est mise en pause 10 min.
+- *Erreurs.* Après 5 s d'erreurs consécutives, la sonde recrée ses handles (requête PDH, NVML, COM, interface réseau).
+- *Valeurs périmées.* Sans mesure réussie depuis environ 3 s, les valeurs de la sonde s'affichent `--`.
+- *ETW.* La session est recréée si elle s'arrête, ou si elle devient muette alors que le jeu affichait des FPS. Les événements perdus sont journalisés. L'arrêt de la session ne bloque jamais l'interface.
+- *Affichage.* Il est redessiné au moins une fois par seconde. Un échec d'`UpdateLayeredWindow` ou une surface perdue (changement de mode d'affichage) est réessayé, et la surface est recréée si besoin.
+
+Chaque incident est noté dans `perfoverlay.log` : quelle sonde, depuis combien de secondes, dernière erreur et son horodatage.
 
 **Zéro allocation dans la boucle de rendu.** Les pixels sont écrits directement dans la DIB, le texte est copié depuis l'atlas, les nombres sont formatés dans des `heapless::String`, et le 1 % Low est calculé par `select_nth_unstable` sur un buffer pré-alloué. La taille de la fenêtre est calculée une fois, sur des valeurs « pire cas » : la DIB n'est recréée qu'en cas de changement de preset, d'écran ou de police.
 

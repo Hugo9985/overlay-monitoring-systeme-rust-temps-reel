@@ -18,6 +18,7 @@ mod render;
 mod shared;
 mod stats;
 mod ui;
+mod watchdog;
 
 #[cfg(windows)]
 mod hotkeys;

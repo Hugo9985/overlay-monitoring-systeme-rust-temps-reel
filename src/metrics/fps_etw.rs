@@ -4,8 +4,10 @@
 //! - session temps réel abonnée aux fournisseurs `Microsoft-Windows-DXGI`
 //!   (D3D10/11/12, et Vulkan/OpenGL quand le pilote présente via DXGI) et
 //!   `Microsoft-Windows-D3D9` ;
-//! - on ne garde que l'événement `Present_Start` du processus cible, et on
-//!   pousse (pid, horodatage QPC) dans un ring SPSC pré-alloué ;
+//! - on ne garde que l'événement `Present_Start` (tous processus sauf le nôtre)
+//!   et on pousse (pid, swapchain, horodatage QPC) dans un ring SPSC
+//!   pré-alloué ; l'UI choisit le processus qui dessine (jeu, ou enfant d'un
+//!   launcher) ;
 //! - aucune injection dans le jeu, aucun hook : compatible anti-cheat.
 //!
 //! Droits : administrateur OU membre du groupe « Utilisateurs du journal de
@@ -16,8 +18,9 @@ use crate::shared::{FpsStatus, FrameSample, Shared};
 use crate::util::wide;
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::*;
 use windows::core::{GUID, PCWSTR, PWSTR};
@@ -45,8 +48,14 @@ const FLUSH_MS: u32 = 100;
 
 struct Ctx {
     producer: rtrb::Producer<FrameSample>,
-    shared: Arc<Shared>,
+    own_pid: u32,
+    /// Événements Present reçus (tous processus) : chien de garde "session muette".
+    events: Arc<AtomicU64>,
 }
+
+/// Attente maximale de la fin du thread ETW à l'arrêt. Au-delà, il est
+/// abandonné : l'UI ne doit jamais rester bloquée sur `join`.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 pub struct EtwSession {
     control: CONTROLTRACE_HANDLE,
@@ -56,6 +65,7 @@ pub struct EtwSession {
     thread: Option<JoinHandle<()>>,
     /// Passe à false si `ProcessTrace` se termine (session arrêtée de l'extérieur).
     alive: Arc<AtomicBool>,
+    events: Arc<AtomicU64>,
     ctx: *mut Ctx,
 }
 
@@ -87,7 +97,7 @@ fn make_props(name: &[u16]) -> Vec<u64> {
     buf
 }
 
-pub fn start(producer: rtrb::Producer<FrameSample>, shared: Arc<Shared>) -> Result<EtwSession, StartError> {
+pub fn start(producer: rtrb::Producer<FrameSample>) -> Result<EtwSession, StartError> {
     let name = wide(SESSION_NAME);
     let mut props = make_props(&name);
     let mut control = CONTROLTRACE_HANDLE::default();
@@ -133,7 +143,8 @@ pub fn start(producer: rtrb::Producer<FrameSample>, shared: Arc<Shared>) -> Resu
             crate::log_warn!("ETW: activation D3D9 échouée ({})", e2.0);
         }
 
-        let ctx = Box::into_raw(Box::new(Ctx { producer, shared }));
+        let events = Arc::new(AtomicU64::new(0));
+        let ctx = Box::into_raw(Box::new(Ctx { producer, own_pid: std::process::id(), events: events.clone() }));
         let mut logfile = EVENT_TRACE_LOGFILEW {
             LoggerName: PWSTR(name.as_ptr() as *mut u16),
             Context: ctx as *mut c_void,
@@ -171,7 +182,7 @@ pub fn start(producer: rtrb::Producer<FrameSample>, shared: Arc<Shared>) -> Resu
         };
 
         crate::log_info!("ETW: session « {SESSION_NAME} » démarrée");
-        Ok(EtwSession { control, name, props, trace, thread, alive, ctx })
+        Ok(EtwSession { control, name, props, trace, thread, alive, events, ctx })
     }
 }
 
@@ -187,8 +198,9 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
         return;
     }
     let ctx = unsafe { &mut *(rec.UserContext as *mut Ctx) };
+    ctx.events.fetch_add(1, Ordering::Relaxed);
     let pid = h.ProcessId;
-    if pid == 0 || pid != ctx.shared.target_pid.load(Ordering::Relaxed) {
+    if pid == 0 || pid == ctx.own_pid {
         return;
     }
     // Payload (DXGI et D3D9) : [pointeur swapchain][Flags u32]...
@@ -217,6 +229,25 @@ impl EtwSession {
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
+
+    /// Nombre d'événements Present reçus depuis le démarrage (tous processus).
+    pub fn event_count(&self) -> u64 {
+        self.events.load(Ordering::Relaxed)
+    }
+
+    /// (événements perdus, tampons temps réel perdus) selon Windows : signe
+    /// d'une session saturée. `None` si la requête échoue.
+    pub fn lost_counts(&self) -> Option<(u32, u32)> {
+        let mut props = make_props(&self.name);
+        let st = unsafe {
+            ControlTraceW(self.control, PCWSTR::null(), props.as_mut_ptr() as *mut _, EVENT_TRACE_CONTROL_QUERY)
+        };
+        if st != ERROR_SUCCESS {
+            return None;
+        }
+        let p = props.as_ptr() as *const EVENT_TRACE_PROPERTIES;
+        Some(unsafe { ((*p).EventsLost, (*p).RealTimeBuffersLost) })
+    }
 }
 
 impl Drop for EtwSession {
@@ -230,7 +261,18 @@ impl Drop for EtwSession {
             );
             let _ = CloseTrace(self.trace);
         }
+        // ProcessTrace rend la main dès la session arrêtée. S'il ne le fait pas,
+        // on ne bloque pas l'UI : le thread et son contexte sont abandonnés
+        // (fuite volontaire de quelques Ko, jamais de use-after-free).
         if let Some(t) = self.thread.take() {
+            let deadline = Instant::now() + STOP_WAIT;
+            while !t.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !t.is_finished() {
+                crate::log_error!("ETW: le thread de lecture ne s'arrête pas, abandonné");
+                return;
+            }
             let _ = t.join();
         }
         unsafe { drop(Box::from_raw(self.ctx)) };
@@ -240,7 +282,7 @@ impl Drop for EtwSession {
 
 /// Démarre la capture et met à jour le statut partagé.
 pub fn start_with_status(producer: rtrb::Producer<FrameSample>, shared: &Arc<Shared>) -> Option<EtwSession> {
-    match start(producer, shared.clone()) {
+    match start(producer) {
         Ok(s) => {
             shared.set_fps_status(FpsStatus::Running);
             Some(s)

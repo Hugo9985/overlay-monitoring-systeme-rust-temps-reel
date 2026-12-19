@@ -41,6 +41,9 @@ CONFIGURATION
   config.toml (à côté de l'exe) est commenté, relu à chaud et sauvegardé
   automatiquement. Menu de l'icône > "Ouvrir config.toml".
   En cas de problème : perfoverlay.log (même dossier).
+  Valeurs qui se figent ? Elles passent maintenant à "--" et la mesure se
+  relance seule. Pour enquêter : debug_log = true dans config.toml, puis
+  lire perfoverlay.log (état de chaque sonde toutes les 10 s).
   Une valeur invalide reprend sa valeur par défaut (les autres sont gardées) ;
   un fichier illisible est copié en config.toml.bak avant d'être réécrit.
 

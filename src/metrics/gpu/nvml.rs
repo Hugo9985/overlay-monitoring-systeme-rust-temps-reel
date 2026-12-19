@@ -2,7 +2,7 @@
 //! Chargement dynamique de 6 fonctions : pas de dépendance de build, pas de
 //! crash si la DLL est absente (machines AMD/Intel). Aucun droit admin requis.
 
-use crate::shared::Snapshot;
+use crate::shared::{NA, Snapshot};
 use crate::util::wide;
 use std::ffi::c_void;
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -90,27 +90,31 @@ impl Nvml {
         }
     }
 
-    pub fn sample(&mut self, s: &mut Snapshot, want_vram: bool) {
+    /// Chaque lecture ratée donne NaN (jamais l'ancienne valeur). `Err` si la
+    /// charge est illisible : handle perdu après un reset du pilote (TDR) ou
+    /// une mise à jour -> la sonde réinitialise NVML.
+    pub fn sample(&mut self, s: &mut Snapshot, want_vram: bool) -> Result<(), &'static str> {
         unsafe {
             let mut u = Utilization::default();
-            if (self.util)(self.dev, &mut u) == NVML_SUCCESS {
-                s.gpu_usage = u.gpu as f32;
-            }
+            let util_ok = (self.util)(self.dev, &mut u) == NVML_SUCCESS;
+            s.gpu_usage = if util_ok { u.gpu.min(100) as f32 } else { NA };
             let mut t = 0u32;
-            if (self.temp)(self.dev, NVML_TEMPERATURE_GPU, &mut t) == NVML_SUCCESS {
-                s.gpu_temp_c = t as f32;
-            }
+            s.gpu_temp_c =
+                if (self.temp)(self.dev, NVML_TEMPERATURE_GPU, &mut t) == NVML_SUCCESS { t as f32 } else { NA };
             let mut c = 0u32;
-            if (self.clock)(self.dev, NVML_CLOCK_GRAPHICS, &mut c) == NVML_SUCCESS {
-                s.gpu_clock_mhz = c as f32;
-            }
+            s.gpu_clock_mhz =
+                if (self.clock)(self.dev, NVML_CLOCK_GRAPHICS, &mut c) == NVML_SUCCESS { c as f32 } else { NA };
             if want_vram {
                 let mut m = Memory::default();
                 if (self.mem)(self.dev, &mut m) == NVML_SUCCESS {
                     s.vram_used_gb = (m.used as f64 / GB) as f32;
                     s.vram_total_gb = (m.total as f64 / GB) as f32;
+                } else {
+                    s.vram_used_gb = NA;
+                    s.vram_total_gb = NA;
                 }
             }
+            if util_ok { Ok(()) } else { Err("NVML: lecture de la charge impossible (GPU perdu ?)") }
         }
     }
 }

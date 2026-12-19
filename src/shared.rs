@@ -12,6 +12,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 pub const MAX_CORES: usize = 64;
+/// Processus candidats pour les FPS : la cible + sa famille (launcher...).
+pub const MAX_CANDIDATES: usize = 8;
 /// Capacité du ring de frames (ETW -> UI). 16384 frames ≈ 16 s à 1000 FPS.
 pub const FRAME_RING_CAPACITY: usize = 16_384;
 
@@ -103,8 +105,11 @@ pub struct Shared {
     pub quit: AtomicBool,
     /// HWND de l'overlay (pour PostMessage depuis les threads de collecte).
     pub hwnd: AtomicIsize,
-    /// PID dont on mesure les FPS (0 = aucun).
-    pub target_pid: AtomicU32,
+    /// Processus candidats pour les FPS : [0] = fenêtre au premier plan (ou
+    /// `target_process`), puis sa famille. 0 = case vide. Écrits par le
+    /// collecteur seul ; une lecture "à cheval" sur une mise à jour est sans
+    /// conséquence (corrigée au tick suivant).
+    candidates: [AtomicU32; MAX_CANDIDATES],
     /// Ping en dixièmes de ms ; `u32::MAX` = indisponible / timeout.
     pub ping_ms_x10: AtomicU32,
     fps_status: AtomicU8,
@@ -118,7 +123,7 @@ impl Shared {
         Self {
             quit: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
-            target_pid: AtomicU32::new(0),
+            candidates: [const { AtomicU32::new(0) }; MAX_CANDIDATES],
             ping_ms_x10: AtomicU32::new(u32::MAX),
             fps_status: AtomicU8::new(FpsStatus::Starting as u8),
             config: Mutex::new(cfg),
@@ -131,6 +136,16 @@ impl Shared {
     }
     pub fn set_fps_status(&self, s: FpsStatus) {
         self.fps_status.store(s as u8, Ordering::Relaxed);
+    }
+
+    pub fn set_candidates(&self, list: &[u32; MAX_CANDIDATES]) {
+        for (slot, &pid) in self.candidates.iter().zip(list) {
+            slot.store(pid, Ordering::Relaxed);
+        }
+    }
+
+    pub fn candidates(&self) -> [u32; MAX_CANDIDATES] {
+        std::array::from_fn(|i| self.candidates[i].load(Ordering::Relaxed))
     }
 
     pub fn ping_ms(&self) -> f32 {

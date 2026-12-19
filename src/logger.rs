@@ -12,7 +12,7 @@ use std::time::Instant;
 static LOG: Mutex<Option<File>> = Mutex::new(None);
 static START: OnceLock<Instant> = OnceLock::new();
 /// Plafond du journal par session : une erreur répétée ne remplit pas le disque.
-const MAX_BYTES: usize = 1024 * 1024;
+const MAX_BYTES: usize = 4 * 1024 * 1024;
 static WRITTEN: AtomicUsize = AtomicUsize::new(0);
 
 pub fn init(path: &Path) {

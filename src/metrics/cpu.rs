@@ -33,11 +33,14 @@ impl Cpu {
         Some(Self { q, total, perf, base_freq, cores, buf: ArrayBuf::default() })
     }
 
-    pub fn sample(&mut self, s: &mut Snapshot) {
+    /// `Err` si PDH ne répond plus : la sonde ne publie pas (pas de valeur
+    /// figée) et recrée la requête si l'erreur persiste.
+    pub fn sample(&mut self, s: &mut Snapshot) -> Result<(), &'static str> {
         if !self.q.collect() {
-            return;
+            return Err("PdhCollectQueryData a échoué");
         }
-        s.cpu_usage = self.total.and_then(pdh::value).map_or(NA, |v| v.clamp(0.0, 100.0) as f32);
+        let total = self.total.map(pdh::value);
+        s.cpu_usage = total.flatten().map_or(NA, |v| v.clamp(0.0, 100.0) as f32);
 
         s.cpu_freq_mhz = match (self.base_freq.and_then(pdh::value), self.perf.and_then(pdh::value)) {
             (Some(base), Some(perf)) if base > 0.0 => (base * perf / 100.0) as f32,
@@ -67,5 +70,7 @@ impl Cpu {
         } else {
             s.cpu_core_count = 0;
         }
+        // Compteur présent mais valeur invalide : PDH a perdu l'instance.
+        if total == Some(None) { Err("compteur de charge CPU invalide") } else { Ok(()) }
     }
 }

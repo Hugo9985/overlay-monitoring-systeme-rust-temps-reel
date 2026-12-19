@@ -17,8 +17,8 @@ use crate::metrics::{self, WM_APP_CONFIG_CHANGED, WM_APP_METRICS, fps_etw};
 use crate::render::Theme;
 use crate::render::canvas::Canvas;
 use crate::render::text::{Fonts, load_font};
-use crate::shared::{FRAME_RING_CAPACITY, FpsStatus, FrameSample, Shared, Snapshot};
-use crate::stats::{FrameStats, History};
+use crate::shared::{FRAME_RING_CAPACITY, FpsStatus, FrameSample, MAX_CANDIDATES, Shared, Snapshot};
+use crate::stats::{FrameStats, History, RenderPicker};
 use crate::tray::{self, MenuAction, MenuState, Tray, WM_APP_TRAY};
 use crate::ui::{self, HIST, View};
 use crate::util::{qpc_freq, qpc_now, wide, wide_os};
@@ -42,6 +42,17 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
 const HIDDEN_TICK_MS: u32 = 250;
 /// Nouvel essai de démarrage ETW après une erreur (session tuée, quota...).
 const ETW_RETRY: Duration = Duration::from_secs(30);
+/// Sans snapshot du collecteur depuis ce délai, CPU/GPU/RAM passent à "--".
+const METRICS_SILENT: Duration = Duration::from_secs(5);
+/// Redessin forcé au moins à cette cadence (l'affichage ne peut pas rester figé
+/// même si aucune donnée ne change).
+const FORCED_REDRAW: Duration = Duration::from_secs(1);
+/// ETW vivant mais muet depuis ce délai alors que le jeu affichait des FPS :
+/// la session est recréée (au plus une fois par `ETW_SILENT_COOLDOWN`).
+const ETW_SILENT: Duration = Duration::from_secs(15);
+const ETW_SILENT_COOLDOWN: Duration = Duration::from_secs(60);
+const ETW_LOST_CHECK: Duration = Duration::from_secs(30);
+const DEBUG_EVERY: Duration = Duration::from_secs(10);
 /// Message interne : la fenêtre au premier plan a changé (Alt-Tab, lancement d'un jeu).
 /// (WM_APP + 1/2 : metrics, + 10 : icône de notification.)
 const WM_APP_FOREGROUND: u32 = 0x8000 + 11;
@@ -184,8 +195,25 @@ pub struct App {
     etw: Option<fps_etw::EtwSession>,
     last_etw_check: Instant,
     last_etw_start: Instant,
-    /// Dernier processus ciblé vu par l'UI (détection des Alt-Tab).
-    last_target_pid: u32,
+    /// Choix du processus qui dessine (fenêtre au premier plan ou enfant de launcher).
+    picker: RenderPicker,
+    /// Processus dont les Present alimentent les stats.
+    render_pid: u32,
+    candidates: [u32; MAX_CANDIDATES],
+    // ---- chiens de garde ----
+    etw_seen: u64,
+    etw_changed_at: Instant,
+    etw_silent_restart: Option<Instant>,
+    etw_lost: (u32, u32),
+    last_etw_lost_check: Instant,
+    last_fps_valid_at: Option<Instant>,
+    last_metrics_at: Instant,
+    metrics_silent: bool,
+    last_draw: Instant,
+    surface_retry_at: Instant,
+    ulw_failures: u32,
+    force_reposition: bool,
+    last_debug: Instant,
     /// Échelle du graphe frametime (ms), lissée pour éviter les sauts.
     ft_scale: f32,
     /// Dernière fenêtre glissante choisie (restaurée en quittant le mode cumulatif).
@@ -223,6 +251,11 @@ impl App {
                 Some(Post::None)
             }
             WM_APP_METRICS => {
+                self.last_metrics_at = Instant::now();
+                if self.metrics_silent {
+                    self.metrics_silent = false;
+                    crate::log_info!("Collecteur: mises à jour rétablies");
+                }
                 if self.snap_out.updated() {
                     let cores_before = self.snap.cpu_core_count;
                     self.snap = *self.snap_out.read();
@@ -318,17 +351,34 @@ impl App {
         {
             self.batch.push(s);
         }
-        let got = self.batch.len();
         self.batch.sort_unstable_by_key(|s| s.qpc);
-        // Changement de cible (Alt-Tab) : l'écart avant la prochaine image du
-        // jeu n'est pas un frametime.
-        let pid = self.shared.target_pid.load(Ordering::Relaxed);
-        if pid != self.last_target_pid {
-            self.last_target_pid = pid;
+        let now_qpc = qpc_now();
+        for s in &self.batch {
+            self.picker.observe(s.pid, s.qpc);
+        }
+        // Processus qui dessine réellement : la fenêtre au premier plan, ou un
+        // enfant de celle-ci (launcher) s'il est seul à présenter des images.
+        self.candidates = self.shared.candidates();
+        let rp = self.picker.choose(&self.candidates, now_qpc);
+        if rp != self.render_pid {
+            if self.cfg.general.debug_log {
+                crate::log_info!(
+                    "[debug] FPS: processus mesuré {} -> {rp} (candidats {:?})",
+                    self.render_pid,
+                    self.candidates
+                );
+            }
+            self.render_pid = rp;
+            // Alt-Tab / changement de cible : l'écart avant la prochaine image
+            // du jeu n'est pas un frametime.
             self.stats.mark_gap();
         }
+        let mut got = 0usize;
         for &s in &self.batch {
-            self.stats.push(s);
+            if s.pid == rp {
+                self.stats.push(s);
+                got += 1;
+            }
         }
 
         // 1b) Chien de garde : si la session ETW s'est arrêtée (stoppée par un
@@ -345,7 +395,14 @@ impl App {
                 && self.last_etw_start.elapsed() >= ETW_RETRY
             {
                 self.start_etw();
+            } else {
+                self.etw_silence_watchdog();
             }
+        }
+        self.metrics_watchdog();
+        if self.cfg.general.debug_log && self.last_debug.elapsed() >= DEBUG_EVERY {
+            self.last_debug = Instant::now();
+            self.debug_report();
         }
 
         // Masqué : rien à calculer ni à dessiner (le ring est déjà vidé).
@@ -358,7 +415,15 @@ impl App {
             if got > 0 || c.valid != self.last_valid {
                 self.dirty = true;
             }
+            if c.valid {
+                self.last_fps_valid_at = Some(Instant::now());
+            }
             self.last_valid = c.valid;
+        }
+        // Redessin périodique garanti : aucune valeur ne peut rester affichée
+        // indéfiniment sans être réévaluée.
+        if self.last_draw.elapsed() >= FORCED_REDRAW {
+            self.dirty = true;
         }
 
         // 2) Sauvegarde différée de la config
@@ -376,6 +441,73 @@ impl App {
             self.update_ft_scale();
             self.present(false);
         }
+    }
+
+    /// ETW vivant mais plus aucun événement (tampons perdus, fournisseur
+    /// désactivé par un autre outil...) alors que le jeu affichait des FPS :
+    /// on recrée la session. Signale aussi les pertes d'événements.
+    fn etw_silence_watchdog(&mut self) {
+        let Some(e) = self.etw.as_ref() else { return };
+        let n = e.event_count();
+        if n != self.etw_seen {
+            self.etw_seen = n;
+            self.etw_changed_at = Instant::now();
+        } else if self.etw_changed_at.elapsed() >= ETW_SILENT
+            && self.last_fps_valid_at.is_some_and(|t| t.elapsed() < ETW_SILENT_COOLDOWN)
+            && self.etw_silent_restart.is_none_or(|t| t.elapsed() >= ETW_SILENT_COOLDOWN)
+        {
+            crate::log_warn!(
+                "ETW: aucun événement depuis {:.0} s alors que le jeu affichait des FPS -> session recréée",
+                self.etw_changed_at.elapsed().as_secs_f32()
+            );
+            self.etw_silent_restart = Some(Instant::now());
+            self.etw = None;
+            self.start_etw();
+            return;
+        }
+        if self.last_etw_lost_check.elapsed() >= ETW_LOST_CHECK {
+            self.last_etw_lost_check = Instant::now();
+            if let Some((ev, buf)) = e.lost_counts()
+                && (ev, buf) != self.etw_lost
+            {
+                if ev > self.etw_lost.0 || buf > self.etw_lost.1 {
+                    crate::log_warn!("ETW: {ev} événements et {buf} tampons perdus depuis le démarrage de la session");
+                }
+                self.etw_lost = (ev, buf);
+            }
+        }
+    }
+
+    /// Collecteur muet (ne devrait plus arriver : il ne fait aucun appel
+    /// bloquant) : on n'affiche pas de valeurs figées.
+    fn metrics_watchdog(&mut self) {
+        if !self.metrics_silent && self.last_metrics_at.elapsed() >= METRICS_SILENT {
+            self.metrics_silent = true;
+            crate::log_error!(
+                "Collecteur: aucun snapshot depuis {:.0} s -> CPU/GPU/RAM affichés \"--\"",
+                self.last_metrics_at.elapsed().as_secs_f32()
+            );
+            let cores = self.snap.cpu_core_count;
+            self.snap = Snapshot { cpu_core_count: cores, ..Snapshot::default() };
+            self.dirty = true;
+        }
+    }
+
+    fn debug_report(&self) {
+        let etw = self
+            .etw
+            .as_ref()
+            .map_or("arrêtée".to_owned(), |e| format!("{} événements, vivante={}", e.event_count(), e.is_alive()));
+        crate::log_info!(
+            "[debug] UI: dernier rendu il y a {} ms, échecs affichage {}, snapshot il y a {} ms, FPS pid {} (candidats {:?}, valides={}), ETW {etw} ({:?})",
+            self.last_draw.elapsed().as_millis(),
+            self.ulw_failures,
+            self.last_metrics_at.elapsed().as_millis(),
+            self.render_pid,
+            self.candidates,
+            self.last_valid,
+            self.shared.fps_status()
+        );
     }
 
     fn flush_due_save(&mut self) {
@@ -424,6 +556,16 @@ impl App {
     /// position/taille (après un relayout), sinon garde la position actuelle
     /// (important pendant un glisser-déposer).
     fn present(&mut self, reposition: bool) {
+        if self.surface.is_none() {
+            // Surface perdue (création ratée pendant un changement de mode
+            // d'affichage) : on réessaie chaque seconde au lieu de rester figé.
+            if Instant::now() >= self.surface_retry_at {
+                self.surface_retry_at = Instant::now() + Duration::from_secs(1);
+                self.relayout();
+            }
+            return;
+        }
+        let reposition = reposition || self.force_reposition;
         let Some(surface) = self.surface.as_mut() else { return };
         let (w, h) = (surface.w, surface.h);
         {
@@ -456,8 +598,8 @@ impl App {
         let pos = POINT { x: self.pos.0, y: self.pos.1 };
         let size = SIZE { cx: w, cy: h };
         let src = POINT::default();
-        unsafe {
-            let _ = UpdateLayeredWindow(
+        let r = unsafe {
+            UpdateLayeredWindow(
                 self.hwnd,
                 None,
                 reposition.then_some(&pos as *const _),
@@ -467,7 +609,31 @@ impl App {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
+            )
+        };
+        match r {
+            Ok(()) => {
+                if self.ulw_failures > 0 {
+                    crate::log_info!("Affichage rétabli après {} échecs", self.ulw_failures);
+                }
+                self.ulw_failures = 0;
+                self.force_reposition = false;
+                self.last_draw = Instant::now();
+            }
+            Err(e) => {
+                self.ulw_failures += 1;
+                if self.ulw_failures == 1 || self.ulw_failures % 100 == 0 {
+                    crate::log_warn!("UpdateLayeredWindow a échoué ({} fois) : {e}", self.ulw_failures);
+                }
+                // Prochain essai : position + taille explicites ; si ça persiste,
+                // surface recréée (DC / bitmap invalidés par un changement de mode).
+                self.force_reposition = true;
+                if self.ulw_failures % 10 == 0 {
+                    self.surface = None;
+                }
+                // Évite de marteler : on retentera au prochain redessin forcé.
+                self.last_draw = Instant::now();
+            }
         }
         if !self.shown {
             self.shown = true;
@@ -546,6 +712,10 @@ impl App {
 
         if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
             self.surface = Surface::new(w, h);
+            if self.surface.is_none() {
+                crate::log_warn!("Surface {w}x{h} impossible à créer, nouvel essai dans 1 s");
+                self.surface_retry_at = Instant::now() + Duration::from_secs(1);
+            }
         }
         self.apply_window_flags();
         if self.cfg.general.visible {
@@ -641,6 +811,9 @@ impl App {
 
     fn start_etw(&mut self) {
         self.last_etw_start = Instant::now();
+        self.etw_seen = 0;
+        self.etw_changed_at = Instant::now();
+        self.etw_lost = (0, 0);
         let (p, c) = rtrb::RingBuffer::new(FRAME_RING_CAPACITY);
         self.frames_in = c;
         self.etw = fps_etw::start_with_status(p, &self.shared);
@@ -913,7 +1086,22 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
         etw,
         last_etw_check: Instant::now(),
         last_etw_start: Instant::now(),
-        last_target_pid: 0,
+        render_pid: 0,
+        picker: RenderPicker::new(qpc_freq()),
+        candidates: [0; MAX_CANDIDATES],
+        etw_seen: 0,
+        etw_changed_at: Instant::now(),
+        etw_silent_restart: None,
+        etw_lost: (0, 0),
+        last_etw_lost_check: Instant::now(),
+        last_fps_valid_at: None,
+        last_metrics_at: Instant::now(),
+        metrics_silent: false,
+        last_draw: Instant::now(),
+        surface_retry_at: Instant::now(),
+        ulw_failures: 0,
+        force_reposition: false,
+        last_debug: Instant::now(),
         ft_scale: 33.3,
         cpu_hist: History::new(),
         gpu_hist: History::new(),

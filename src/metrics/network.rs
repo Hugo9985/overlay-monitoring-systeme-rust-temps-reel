@@ -23,7 +23,9 @@ impl Throughput {
         Self { if_index: 0, last: None, next_route_check: Instant::now() }
     }
 
-    pub fn sample(&mut self, s: &mut Snapshot, dest: Option<Ipv4Addr>) {
+    /// `Err` si l'interface a disparu (VPN coupé, Wi-Fi changé) : la sonde est
+    /// recréée et l'interface re-détectée.
+    pub fn sample(&mut self, s: &mut Snapshot, dest: Option<Ipv4Addr>) -> Result<(), &'static str> {
         let now = Instant::now();
         if now >= self.next_route_check {
             // L'interface active peut changer (Wi-Fi <-> Ethernet, VPN).
@@ -35,14 +37,16 @@ impl Throughput {
             }
             self.next_route_check = now + Duration::from_secs(10);
         }
+        s.net_down_bps = NA;
+        s.net_up_bps = NA;
         if self.if_index == 0 {
-            s.net_down_bps = NA;
-            s.net_up_bps = NA;
-            return;
+            return Ok(()); // hors ligne : pas une panne
         }
         let mut row = MIB_IF_ROW2 { InterfaceIndex: self.if_index, ..Default::default() };
         if unsafe { GetIfEntry2(&mut row) }.is_err() {
-            return;
+            self.last = None;
+            self.next_route_check = now; // re-détecte l'interface au prochain tour
+            return Err("GetIfEntry2 a échoué (interface disparue ?)");
         }
         let (rx, tx) = (row.InOctets, row.OutOctets);
         if let Some((t0, rx0, tx0)) = self.last {
@@ -53,6 +57,7 @@ impl Throughput {
             }
         }
         self.last = Some((now, rx, tx));
+        Ok(())
     }
 }
 

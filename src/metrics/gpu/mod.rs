@@ -26,11 +26,11 @@ impl Gpu {
         }
     }
 
-    pub fn sample(&mut self, s: &mut Snapshot, want_vram: bool) {
+    pub fn sample(&mut self, s: &mut Snapshot, want_vram: bool) -> Result<(), &'static str> {
         match self {
             Gpu::Nvml(n) => n.sample(s, want_vram),
             Gpu::Generic(g) => g.sample(s),
-            Gpu::None => {}
+            Gpu::None => Err("aucun GPU"),
         }
     }
 }
