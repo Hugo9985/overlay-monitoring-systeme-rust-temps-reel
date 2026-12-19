@@ -32,6 +32,13 @@ const SWITCH_MIN_FRAMES: u32 = 8;
 const ACTIVITY_BUCKET_MS: f64 = 500.0;
 /// Nombre de swapchains suivies simultanément pour un même jeu.
 const SC_SLOTS: usize = 4;
+/// Un autre processus doit présenter en continu pendant ce délai avant de
+/// remplacer le jeu mesuré : un Alt-Tab bref (Discord, navigateur...) ne remet
+/// donc pas AVG / Min / 1% Low à zéro.
+const PID_SWITCH_MS: f64 = 2000.0;
+/// Plafond d'affichage des FPS (écrans de chargement à 20 000 FPS, Present
+/// en double) : garde des valeurs lisibles et une mise en page stable.
+const FPS_DISPLAY_MAX: f32 = 9999.0;
 /// En mode cumulatif, le ring ne sert qu'aux FPS instantanés et au graphe.
 const GRAPH_WINDOW_MS: f64 = 10_000.0;
 /// Histogramme du mode cumulatif : 4000 cases de 0,05 ms = 0 à 200 ms.
@@ -173,6 +180,10 @@ pub struct FrameStats {
     last_qpc: i64,
     activity: [ScActivity; SC_SLOTS],
     bucket_ticks: i64,
+    /// Candidat au remplacement du processus mesuré : (pid, 1er qpc vu).
+    pending_pid: Option<(u32, i64)>,
+    /// La prochaine frame ne doit pas produire de frametime (retour d'Alt-Tab).
+    gap: bool,
     pub cur: Computed,
 }
 
@@ -193,6 +204,8 @@ impl FrameStats {
             last_qpc: 0,
             activity: [ScActivity::default(); SC_SLOTS],
             bucket_ticks: ((ACTIVITY_BUCKET_MS / 1000.0) * qpc_freq.max(1) as f64) as i64,
+            pending_pid: None,
+            gap: false,
             cur: Computed::default(),
         };
         s.set_window(window_seconds);
@@ -225,10 +238,33 @@ impl FrameStats {
         self.cur = Computed::default();
     }
 
+    /// Le processus ciblé a changé (Alt-Tab, focus) : l'écart jusqu'à la
+    /// prochaine image n'est pas un vrai frametime et ne doit pas fausser
+    /// Min / 1% Low.
+    pub fn mark_gap(&mut self) {
+        self.gap = true;
+    }
+
     /// Les échantillons doivent arriver triés par `qpc` (l'UI trie chaque lot).
     pub fn push(&mut self, s: FrameSample) {
         if s.pid != self.last_pid {
-            // Nouveau jeu au premier plan : on repart de zéro.
+            if self.last_pid != 0 {
+                // Autre processus : on ne bascule que s'il présente en continu.
+                match self.pending_pid {
+                    Some((pid, since)) if pid == s.pid => {
+                        if ((s.qpc - since) as f64 * self.qpc_to_ms) < PID_SWITCH_MS {
+                            return;
+                        }
+                    }
+                    _ => {
+                        self.pending_pid = Some((s.pid, s.qpc));
+                        return;
+                    }
+                }
+            }
+            // Nouveau jeu mesuré : on repart de zéro.
+            self.pending_pid = None;
+            self.gap = false;
             self.reset();
             self.activity = [ScActivity::default(); SC_SLOTS];
             self.last_pid = s.pid;
@@ -237,6 +273,7 @@ impl FrameStats {
             self.track(s);
             return;
         }
+        self.pending_pid = None;
         let other_score = self.track(s);
         if s.swapchain != self.swapchain {
             // Autre swapchain du même processus : on ne compte qu'une seule
@@ -255,7 +292,7 @@ impl FrameStats {
             return; // doublon ou événement en retard
         }
         self.last_qpc = s.qpc;
-        if dt > MAX_FRAMETIME_MS {
+        if std::mem::take(&mut self.gap) || dt > MAX_FRAMETIME_MS || !dt.is_finite() {
             return;
         }
         let cap = self.ring.len();
@@ -340,7 +377,7 @@ impl FrameStats {
                 break;
             }
         }
-        let fps_now = (n as f64 * 1000.0 / acc) as f32;
+        let fps_now = fps_val(n as f64 * 1000.0 / acc);
         let frametime_ms = (acc / n as f64) as f32;
 
         if self.cumulative {
@@ -349,10 +386,10 @@ impl FrameStats {
                 valid: true,
                 fps_now,
                 frametime_ms,
-                avg: (c.frames as f64 * 1000.0 / c.ms) as f32,
-                min: 1000.0 / c.ft_max,
-                max: 1000.0 / c.ft_min,
-                low1: c.low1(),
+                avg: fps_val(c.frames as f64 * 1000.0 / c.ms),
+                min: fps_val(1000.0 / c.ft_max as f64),
+                max: fps_val(1000.0 / c.ft_min as f64),
+                low1: fps_val(c.low1() as f64),
                 frames: c.frames.min(u32::MAX as u64) as u32,
             };
             return self.cur;
@@ -377,14 +414,20 @@ impl FrameStats {
             valid: true,
             fps_now,
             frametime_ms,
-            avg: (self.len as f64 * 1000.0 / self.sum_ms) as f32,
-            min: 1000.0 / ft_max,
-            max: 1000.0 / ft_min,
-            low1: (1000.0 * k as f64 / worst_sum) as f32,
+            avg: fps_val(self.len as f64 * 1000.0 / self.sum_ms),
+            min: fps_val(1000.0 / ft_max as f64),
+            max: fps_val(1000.0 / ft_min as f64),
+            low1: fps_val(1000.0 * k as f64 / worst_sum),
             frames: self.len as u32,
         };
         self.cur
     }
+}
+
+/// FPS affichable : fini, borné à [0, FPS_DISPLAY_MAX] (NaN / inf -> 0).
+#[inline]
+fn fps_val(v: f64) -> f32 {
+    if v.is_finite() { v.clamp(0.0, FPS_DISPLAY_MAX as f64) as f32 } else { 0.0 }
 }
 
 /// Historique fixe (courbes de charge CPU/GPU), ring de taille constante.
@@ -581,6 +624,51 @@ mod tests {
         assert!(!st.compute(t).valid);
         st.push(FrameSample { pid: 7, swapchain: SC, qpc: t + 100_000 });
         assert_eq!(st.len(), 0);
+    }
+
+    /// Alt-Tab : l'écart jusqu'au retour ne doit pas devenir un frametime.
+    #[test]
+    fn alt_tab_gap_is_not_a_frametime() {
+        let mut st = FrameStats::new(FREQ, 10.0);
+        let t = feed(&mut st, &[10.0; 200]);
+        st.mark_gap();
+        let t = feed_from(&mut st, t + FREQ * 8 / 10, &[10.0; 100]); // absent 800 ms
+        let c = st.compute(t);
+        assert!((c.min - 100.0).abs() < 0.5, "Min faussé par l'Alt-Tab : {c:?}");
+        assert!((c.low1 - 100.0).abs() < 0.5, "{c:?}");
+    }
+
+    /// Un autre processus qui présente brièvement ne remet pas les stats à zéro ;
+    /// s'il présente en continu plus de 2 s, il devient la cible.
+    #[test]
+    fn other_pid_needs_sustained_presents() {
+        let mut st = FrameStats::new(FREQ, 0.0); // cumulatif
+        let mut t = feed(&mut st, &[10.0; 300]);
+        for _ in 0..50 {
+            t += FREQ / 60;
+            st.push(FrameSample { pid: 99, swapchain: 1, qpc: t }); // ~0,8 s
+        }
+        st.mark_gap();
+        let t = feed_from(&mut st, t, &[10.0; 10]);
+        // 300 + 10 images, moins la 1re après le retour (pas de frametime).
+        assert_eq!(st.compute(t).frames, 309, "stats conservées après un Alt-Tab bref");
+
+        let mut t = t;
+        for _ in 0..200 {
+            t += FREQ / 60;
+            st.push(FrameSample { pid: 99, swapchain: 1, qpc: t }); // ~3,3 s
+        }
+        let c = st.compute(t);
+        assert!(c.valid && (c.fps_now - 60.0).abs() < 2.0, "bascule vers le nouveau processus : {c:?}");
+        assert!(c.frames < 100);
+    }
+
+    #[test]
+    fn absurd_fps_are_clamped() {
+        let mut st = FrameStats::new(FREQ, 10.0);
+        let t = feed(&mut st, &[0.01; 500]); // 100 000 FPS
+        let c = st.compute(t);
+        assert!(c.valid && c.fps_now <= FPS_DISPLAY_MAX && c.max <= FPS_DISPLAY_MAX && c.avg.is_finite());
     }
 
     #[test]

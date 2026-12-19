@@ -25,11 +25,12 @@ use crate::util::{qpc_freq, qpc_now, wide, wide_os};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -37,8 +38,28 @@ use windows::core::{BOOL, PCWSTR, w};
 
 const TIMER_RENDER: usize = 1;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+/// Overlay masqué : on ne fait que vider le ring de frames, 4 fois par seconde.
+const HIDDEN_TICK_MS: u32 = 250;
+/// Nouvel essai de démarrage ETW après une erreur (session tuée, quota...).
+const ETW_RETRY: Duration = Duration::from_secs(30);
+/// Message interne : la fenêtre au premier plan a changé (Alt-Tab, lancement d'un jeu).
+/// (WM_APP + 1/2 : metrics, + 10 : icône de notification.)
+const WM_APP_FOREGROUND: u32 = 0x8000 + 11;
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// HWND de l'overlay pour le callback WinEvent (qui n'a pas de contexte).
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Hook WinEvent "hors contexte" : aucune DLL injectée, Windows nous rappelle
+/// sur notre propre thread UI, pendant `GetMessageW`. Coût nul hors Alt-Tab.
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, fg: HWND, _: i32, _: i32, _: u32, _: u32) {
+    let h = OVERLAY_HWND.load(Ordering::Relaxed);
+    if h != 0 && fg.0 as isize != h {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_FOREGROUND, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -162,6 +183,11 @@ pub struct App {
     batch: Vec<FrameSample>,
     etw: Option<fps_etw::EtwSession>,
     last_etw_check: Instant,
+    last_etw_start: Instant,
+    /// Dernier processus ciblé vu par l'UI (détection des Alt-Tab).
+    last_target_pid: u32,
+    /// Échelle du graphe frametime (ms), lissée pour éviter les sauts.
+    ft_scale: f32,
     /// Dernière fenêtre glissante choisie (restaurée en quittant le mode cumulatif).
     last_window_seconds: f32,
     stats: FrameStats,
@@ -186,6 +212,7 @@ pub struct App {
     tray: Tray,
     save_due: Option<Instant>,
     last_topmost: Instant,
+    fg_hook: HWINEVENTHOOK,
 }
 
 impl App {
@@ -212,6 +239,21 @@ impl App {
             }
             WM_APP_CONFIG_CHANGED => {
                 self.reload_config();
+                Some(Post::None)
+            }
+            // Un jeu (borderless) qui passe au premier plan peut repasser
+            // devant nous : on se remet immédiatement au-dessus.
+            WM_APP_FOREGROUND => {
+                if self.cfg.general.visible {
+                    self.assert_topmost();
+                }
+                Some(Post::None)
+            }
+            // Fermeture de session / arrêt de Windows : le processus peut être
+            // tué juste après -> sauvegarde et arrêt ETW (pas de session orpheline).
+            WM_ENDSESSION if wp.0 != 0 => {
+                self.flush_save();
+                self.etw = None;
                 Some(Post::None)
             }
             WM_HOTKEY => {
@@ -278,19 +320,38 @@ impl App {
         }
         let got = self.batch.len();
         self.batch.sort_unstable_by_key(|s| s.qpc);
+        // Changement de cible (Alt-Tab) : l'écart avant la prochaine image du
+        // jeu n'est pas un frametime.
+        let pid = self.shared.target_pid.load(Ordering::Relaxed);
+        if pid != self.last_target_pid {
+            self.last_target_pid = pid;
+            self.stats.mark_gap();
+        }
         for &s in &self.batch {
             self.stats.push(s);
         }
 
         // 1b) Chien de garde : si la session ETW s'est arrêtée (stoppée par un
-        //     autre outil, par exemple), on la relance.
+        //     autre outil, par exemple) ou n'a pas pu démarrer, on la relance.
         if self.last_etw_check.elapsed() >= Duration::from_secs(2) {
             self.last_etw_check = Instant::now();
             if self.etw.as_ref().is_some_and(|e| !e.is_alive()) {
                 crate::log_warn!("ETW: session arrêtée de l'extérieur, redémarrage");
                 self.etw = None;
                 self.start_etw();
+            } else if self.etw.is_none()
+                && self.cfg.fps.enabled
+                && self.shared.fps_status() == FpsStatus::Error
+                && self.last_etw_start.elapsed() >= ETW_RETRY
+            {
+                self.start_etw();
             }
+        }
+
+        // Masqué : rien à calculer ni à dessiner (le ring est déjà vidé).
+        if !self.cfg.general.visible {
+            self.flush_due_save();
+            return;
         }
         if self.cfg.fps.enabled {
             let c = self.stats.compute(qpc_now());
@@ -301,6 +362,23 @@ impl App {
         }
 
         // 2) Sauvegarde différée de la config
+        self.flush_due_save();
+
+        // 3) Certains jeux se remettent "topmost" : on réaffirme périodiquement
+        //    (en plus du hook premier plan).
+        if self.last_topmost.elapsed() >= Duration::from_millis(self.cfg.general.topmost_reassert_ms as u64) {
+            self.assert_topmost();
+        }
+
+        // 4) Redessin seulement si nécessaire
+        if self.dirty {
+            self.dirty = false;
+            self.update_ft_scale();
+            self.present(false);
+        }
+    }
+
+    fn flush_due_save(&mut self) {
         if let Some(due) = self.save_due
             && Instant::now() >= due
         {
@@ -309,32 +387,37 @@ impl App {
                 crate::log_warn!("Sauvegarde config impossible : {e}");
             }
         }
+    }
 
-        if !self.cfg.general.visible {
-            return;
+    fn assert_topmost(&mut self) {
+        self.last_topmost = Instant::now();
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
+            );
         }
+    }
 
-        // 3) Certains jeux se remettent "topmost" : on réaffirme périodiquement.
-        if self.last_topmost.elapsed() >= Duration::from_millis(self.cfg.general.topmost_reassert_ms as u64) {
-            self.last_topmost = Instant::now();
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
-                );
-            }
-        }
-
-        // 4) Redessin seulement si nécessaire
-        if self.dirty {
-            self.dirty = false;
-            self.present(false);
-        }
+    /// Échelle du graphe frametime : paliers fixes (33, 50, 66, 100, 200,
+    /// 500, 1000 ms). Monte immédiatement pour montrer un pic, redescend en
+    /// douceur (~3 s) : plus de "sauts" de la courbe à chaque saccade.
+    fn update_ft_scale(&mut self) {
+        const STEPS: [f32; 7] = [33.3, 50.0, 66.7, 100.0, 200.0, 500.0, 1000.0];
+        let worst = self.stats.recent(ui::FT_GRAPH_COLS).fold(0.0f32, f32::max) * 1.15;
+        let target = STEPS.iter().copied().find(|&s| s >= worst).unwrap_or(1000.0);
+        self.ft_scale = if target >= self.ft_scale || !self.ft_scale.is_finite() {
+            target
+        } else {
+            // Décroissance par tick, bornée par le palier cible.
+            let decay = 1.0 - 0.35 / self.cfg.general.render_hz.max(1) as f32;
+            (self.ft_scale * decay).max(target)
+        };
     }
 
     /// Dessine dans la DIB puis pousse vers DWM. `reposition` : applique aussi
@@ -354,6 +437,7 @@ impl App {
                 snap: &self.snap,
                 ping_ms: self.shared.ping_ms(),
                 frames: Some(&self.stats),
+                ft_scale: self.ft_scale,
                 cpu_hist: Some(&self.cpu_hist),
                 gpu_hist: Some(&self.gpu_hist),
                 unlocked: !self.cfg.general.locked,
@@ -433,6 +517,7 @@ impl App {
             snap: &wsnap,
             ping_ms: 999.0,
             frames: None,
+            ft_scale: 33.3,
             cpu_hist: None,
             gpu_hist: None,
             unlocked: false,
@@ -555,6 +640,7 @@ impl App {
     }
 
     fn start_etw(&mut self) {
+        self.last_etw_start = Instant::now();
         let (p, c) = rtrb::RingBuffer::new(FRAME_RING_CAPACITY);
         self.frames_in = c;
         self.etw = fps_etw::start_with_status(p, &self.shared);
@@ -627,7 +713,7 @@ impl App {
     /// Réglages qui ne passent pas par la mise en page.
     fn apply_runtime_settings(&mut self) {
         self.stats.set_window(self.cfg.fps.window_seconds);
-        let ms = 1000 / self.cfg.general.render_hz.max(1);
+        let ms = if self.cfg.general.visible { 1000 / self.cfg.general.render_hz.max(1) } else { HIDDEN_TICK_MS };
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_RENDER, ms, None);
         }
@@ -648,7 +734,12 @@ impl App {
         hotkeys::unregister_all(self.hwnd);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_RENDER);
+            if !self.fg_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.fg_hook);
+                self.fg_hook = HWINEVENTHOOK::default();
+            }
         }
+        OVERLAY_HWND.store(0, Ordering::Relaxed);
         self.tray.remove();
     }
 }
@@ -778,6 +869,21 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
             .map_err(|e| format!("CreateWindowExW : {e}"))?
     };
     shared.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
+    OVERLAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    let fg_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if fg_hook.is_invalid() {
+        crate::log_warn!("Hook premier plan indisponible : réaffirmation périodique seulement");
+    }
 
     let icon = unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
@@ -806,6 +912,9 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
         batch: Vec::with_capacity(FRAME_RING_CAPACITY),
         etw,
         last_etw_check: Instant::now(),
+        last_etw_start: Instant::now(),
+        last_target_pid: 0,
+        ft_scale: 33.3,
         cpu_hist: History::new(),
         gpu_hist: History::new(),
         font,
@@ -823,6 +932,7 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
         tray: Tray::new(hwnd, icon),
         save_due: None,
         last_topmost: Instant::now(),
+        fg_hook,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     APP.with(|cell| {
@@ -844,12 +954,17 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
 
     // ---- arrêt propre ----
     shared.quit.store(true, Ordering::Relaxed);
-    collector.thread().unpark();
-    ping.thread().unpark();
+    let workers = [collector, ping];
+    for t in workers.iter().flatten() {
+        t.thread().unpark();
+    }
     let app = APP.with(|cell| cell.borrow_mut().take());
     drop(app); // sauvegarde, retire l'icône, arrête ETW
-    let _ = collector.join();
-    let _ = ping.join();
+    for t in workers.into_iter().flatten() {
+        if t.join().is_err() {
+            crate::log_warn!("Un thread de collecte s'est terminé en erreur");
+        }
+    }
     crate::log_info!("Arrêt");
     Ok(())
 }

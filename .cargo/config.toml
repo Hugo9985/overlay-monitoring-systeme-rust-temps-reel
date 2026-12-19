@@ -1,0 +1,5 @@
+# Runtime C lié statiquement pour la cible MSVC : l'exe se lance sur un PC
+# sans « Visual C++ Redistributable » (archive autonome). La cible GNU
+# n'utilise que msvcrt.dll, fourni par Windows.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

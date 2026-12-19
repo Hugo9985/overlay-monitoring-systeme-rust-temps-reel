@@ -292,6 +292,48 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Comme `parse`, mais une valeur invalide (faute de frappe, type erroné,
+    /// option d'une ancienne version) n'invalide que sa propre clé : elle prend
+    /// sa valeur par défaut et son nom est renvoyé. Seule une erreur de
+    /// syntaxe TOML fait échouer le chargement.
+    pub fn parse_lenient(text: &str) -> Result<(Self, Vec<String>), String> {
+        if let Ok(cfg) = Self::parse(text) {
+            return Ok((cfg, Vec::new()));
+        }
+        let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+        let fits = |t: &toml::Table| toml::Value::Table(t.clone()).try_into::<Config>().is_ok();
+        let mut good = toml::Table::new();
+        let mut ignored = Vec::new();
+        for (section, value) in table {
+            match value {
+                toml::Value::Table(sub) => {
+                    good.insert(section.clone(), toml::Value::Table(toml::Table::new()));
+                    for (key, v) in sub {
+                        if let Some(toml::Value::Table(t)) = good.get_mut(&section) {
+                            t.insert(key.clone(), v);
+                        }
+                        if !fits(&good) {
+                            if let Some(toml::Value::Table(t)) = good.get_mut(&section) {
+                                t.remove(&key);
+                            }
+                            ignored.push(format!("{section}.{key}"));
+                        }
+                    }
+                }
+                other => {
+                    good.insert(section.clone(), other);
+                    if !fits(&good) {
+                        good.remove(&section);
+                        ignored.push(section);
+                    }
+                }
+            }
+        }
+        let mut cfg: Config = toml::Value::Table(good).try_into().map_err(|e: toml::de::Error| e.to_string())?;
+        cfg.sanitize();
+        Ok((cfg, ignored))
+    }
+
     pub fn sanitize(&mut self) {
         let g = &mut self.general;
         g.render_hz = g.render_hz.clamp(1, 60);
@@ -485,22 +527,60 @@ fn dir_writable(dir: &Path) -> bool {
 /// En cas d'erreur de syntaxe, garde les valeurs par défaut et renvoie l'erreur
 /// (le fichier de l'utilisateur n'est PAS écrasé).
 pub fn load_or_create(path: &Path) -> (Config, Option<String>) {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match Config::parse(&text) {
-            Ok(cfg) => (cfg, None),
-            Err(e) => (Config::default(), Some(format!("config.toml invalide : {e}"))),
-        },
-        Err(_) => {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            // Tolère un BOM UTF-8 (Bloc-notes) et des octets non UTF-8.
+            let text = String::from_utf8_lossy(&bytes);
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            match Config::parse_lenient(text) {
+                Ok((cfg, ignored)) if ignored.is_empty() => (cfg, None),
+                Ok((cfg, ignored)) => {
+                    let bak = backup(path);
+                    (
+                        cfg,
+                        Some(format!(
+                            "config.toml : valeurs invalides remplacées par défaut : {}{bak}",
+                            ignored.join(", ")
+                        )),
+                    )
+                }
+                Err(e) => {
+                    // Fichier illisible : valeurs par défaut, mais on garde une
+                    // copie avant que la prochaine sauvegarde auto ne l'écrase.
+                    let bak = backup(path);
+                    (Config::default(), Some(format!("config.toml invalide, valeurs par défaut utilisées : {e}{bak}")))
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let cfg = Config::default();
             let warn = save(path, &cfg).err();
             (cfg, warn)
         }
+        // Fichier présent mais verrouillé / sans droits : on ne l'écrase pas.
+        Err(e) => (Config::default(), Some(format!("config.toml illisible ({e}), valeurs par défaut utilisées"))),
     }
 }
 
+/// Copie `config.toml` -> `config.toml.bak` ; renvoie un suffixe de message.
+fn backup(path: &Path) -> String {
+    let bak = path.with_extension("toml.bak");
+    match std::fs::copy(path, &bak) {
+        Ok(_) => format!(" (copie de l'original : {})", bak.display()),
+        Err(_) => String::new(),
+    }
+}
+
+/// Rechargement à chaud : tolérant, les clés invalides sont journalisées.
 pub fn load(path: &Path) -> Result<Config, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    Config::parse(&text)
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let (cfg, ignored) = Config::parse_lenient(text)?;
+    if !ignored.is_empty() {
+        crate::log_warn!("config.toml : valeurs invalides ignorées : {}", ignored.join(", "));
+    }
+    Ok(cfg)
 }
 
 /// Écriture atomique (fichier temporaire + rename).
@@ -554,6 +634,35 @@ mod tests {
     fn regenerate_default_file() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/config/default.toml");
         std::fs::write(path, Config::default().to_toml()).unwrap();
+    }
+
+    #[test]
+    fn lenient_keeps_valid_keys() {
+        let text = "[general]\npreset = \"nimporte\"\nmargin = 40\n[fps]\nwindow_seconds = \"dix\"\n\
+                    [theme]\nbackground_alpha = 0.3\n";
+        assert!(Config::parse(text).is_err());
+        let (cfg, ignored) = Config::parse_lenient(text).unwrap();
+        assert_eq!(cfg.general.preset, Preset::default());
+        assert_eq!(cfg.general.margin, 40);
+        assert_eq!(cfg.theme.background_alpha, 0.3);
+        assert_eq!(ignored, vec!["fps.window_seconds".to_owned(), "general.preset".to_owned()]);
+        assert!(Config::parse_lenient("[general\npreset=").is_err(), "erreur de syntaxe");
+    }
+
+    #[test]
+    fn load_or_create_backs_up_broken_file() {
+        let dir = std::env::temp_dir().join(format!("perfoverlay_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "\u{feff}[general\nbroken").unwrap();
+        let (cfg, warn) = load_or_create(&path);
+        assert_eq!(cfg, Config::default());
+        assert!(warn.is_some());
+        assert!(dir.join("config.toml.bak").exists());
+        // BOM accepté
+        std::fs::write(&path, "\u{feff}[general]\nmargin = 33\n").unwrap();
+        assert_eq!(load_or_create(&path).0.general.margin, 33);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

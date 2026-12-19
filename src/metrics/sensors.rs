@@ -22,6 +22,9 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Memory::*;
 use windows::core::PCWSTR;
 
+/// Taille maximale lue depuis LibreHardwareMonitor (`data.json` fait ~100-500 Ko).
+const LHM_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 const AUTO_LABELS: [&str; 6] =
     ["CPU Package", "CPU (Tctl/Tdie)", "Core (Tctl/Tdie)", "CPU Die (average)", "Core Max", "CPU"];
 
@@ -96,7 +99,8 @@ impl Sensors {
         s.set_read_timeout(Some(Duration::from_millis(400))).ok()?;
         s.write_all(b"GET /data.json HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
         self.lhm_buf.clear();
-        s.read_to_end(&mut self.lhm_buf).ok()?;
+        // Borne la réponse (un serveur défaillant ne doit pas faire grossir la RAM).
+        s.take(LHM_MAX_BYTES).read_to_end(&mut self.lhm_buf).ok()?;
         let body = &self.lhm_buf[..];
         if !self.label.is_empty() {
             return lhm_find_temp(body, self.label.as_bytes());
@@ -172,8 +176,8 @@ impl HwInfo {
             self.cached = self.scan(label);
             self.rescan_at = now + Duration::from_secs(30);
         }
-        let off = self.cached?;
-        let b = self.bytes().get(off + R_VALUE..off + R_VALUE + 8)?;
+        let off = self.cached?.checked_add(R_VALUE)?;
+        let b = self.bytes().get(off..off.checked_add(8)?)?;
         let v = f64::from_le_bytes(b.try_into().ok()?) as f32;
         (v > 0.0 && v < 150.0).then_some(v)
     }
@@ -188,8 +192,9 @@ impl HwInfo {
         let labels: Vec<&str> = if label.is_empty() { AUTO_LABELS.to_vec() } else { vec![label] };
         for want in labels {
             for i in 0..count {
-                let off = base + i * elem;
-                if off + elem > self.size {
+                // Arithmétique vérifiée : l'en-tête vient d'un autre processus.
+                let Some(off) = i.checked_mul(elem).and_then(|o| o.checked_add(base)) else { break };
+                if off.checked_add(elem).is_none_or(|end| end > self.size) {
                     break;
                 }
                 if self.u32_at(off) != Some(READING_TEMP) {

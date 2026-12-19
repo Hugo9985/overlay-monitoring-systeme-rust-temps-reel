@@ -19,7 +19,7 @@ pub mod sensors;
 
 use crate::config::Config;
 use crate::shared::{NA, Shared, Snapshot};
-use crate::util::wide;
+use crate::util::{instant_ago, wide};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -63,7 +63,7 @@ pub fn spawn_collector(
     shared: Arc<Shared>,
     mut out: triple_buffer::Input<Snapshot>,
     config_path: PathBuf,
-) -> JoinHandle<()> {
+) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("collector".into())
         .spawn(move || {
@@ -74,8 +74,8 @@ pub fn spawn_collector(
             let mut target = TargetTracker::new(&cfg.fps.target_process);
             let mut cfg_mtime = mtime(&config_path);
             let mut tick: u64 = 0;
-            let mut last_temp = Instant::now() - Duration::from_secs(10);
-            let mut last_audio = Instant::now() - Duration::from_secs(60);
+            let mut last_temp = instant_ago(Duration::from_secs(10));
+            let mut last_audio = instant_ago(Duration::from_secs(60));
             let mut last_cfg_check = Instant::now();
 
             while !shared.should_quit() {
@@ -148,7 +148,8 @@ pub fn spawn_collector(
                 }
             }
         })
-        .expect("thread collector")
+        .map_err(|e| crate::log_error!("Thread collecteur impossible à créer : {e}"))
+        .ok()
 }
 
 fn post(shared: &Shared, msg: u32) {

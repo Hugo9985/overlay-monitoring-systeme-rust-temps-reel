@@ -81,8 +81,11 @@ pub fn rate(bps: f32) -> S {
         let _ = write!(s, "{:.0}K", bps / 1000.0);
     } else if bps < 10_000_000.0 {
         let _ = write!(s, "{:.1}M", bps / 1_000_000.0);
-    } else {
+    } else if bps < 1_000_000_000.0 {
         let _ = write!(s, "{:.0}M", bps / 1_000_000.0);
+    } else {
+        // ≥ 1 Go/s (10 GbE) : reste sur 4 caractères comme les autres cas.
+        let _ = write!(s, "{:.1}G", bps / 1_000_000_000.0);
     }
     s
 }
@@ -103,5 +106,7 @@ mod tests {
         assert_eq!(rate(850_000.0).as_str(), "850K");
         assert_eq!(rate(1_234_000.0).as_str(), "1.2M");
         assert_eq!(rate(55_000_000.0).as_str(), "55M");
+        assert_eq!(rate(1_250_000_000.0).as_str(), "1.2G");
+        assert_eq!(rate(f32::INFINITY).as_str(), "--");
     }
 }

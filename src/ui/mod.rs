@@ -16,6 +16,8 @@ use crate::stats::{Computed, FrameStats, History};
 
 /// Nombre d'échantillons conservés pour les courbes de charge CPU/GPU.
 pub const HIST: usize = 256;
+/// Frames examinées pour l'échelle du graphe frametime (≥ largeur du graphe).
+pub const FT_GRAPH_COLS: usize = 640;
 
 pub struct View<'a> {
     pub cfg: &'a Config,
@@ -27,6 +29,8 @@ pub struct View<'a> {
     pub snap: &'a Snapshot,
     pub ping_ms: f32,
     pub frames: Option<&'a FrameStats>,
+    /// Échelle verticale du graphe frametime (ms), lissée par l'App.
+    pub ft_scale: f32,
     pub cpu_hist: Option<&'a History<HIST>>,
     pub gpu_hist: Option<&'a History<HIST>>,
     pub unlocked: bool,
@@ -212,6 +216,7 @@ mod preview {
                 snap: &ws,
                 ping_ms: 999.0,
                 frames: None,
+                ft_scale: 33.3,
                 cpu_hist: None,
                 gpu_hist: None,
                 unlocked: false,

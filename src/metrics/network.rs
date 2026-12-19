@@ -69,8 +69,12 @@ pub fn resolve(host: &str) -> Option<Ipv4Addr> {
     })
 }
 
-pub fn spawn_ping(shared: Arc<Shared>) -> JoinHandle<()> {
-    std::thread::Builder::new().name("ping".into()).spawn(move || ping_loop(shared)).expect("thread ping")
+pub fn spawn_ping(shared: Arc<Shared>) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("ping".into())
+        .spawn(move || ping_loop(shared))
+        .map_err(|e| crate::log_error!("Thread ping impossible à créer : {e}"))
+        .ok()
 }
 
 fn ping_loop(shared: Arc<Shared>) {
@@ -84,7 +88,8 @@ fn ping_loop(shared: Arc<Shared>) {
     let mut gen_seen = 0;
     let (mut enabled, mut host, mut interval) = (false, String::new(), Duration::from_secs(2));
     let mut target: Option<Ipv4Addr> = None;
-    let mut resolved_at = Instant::now();
+    let mut resolved_at: Option<Instant> = None; // None = à résoudre maintenant
+    let mut warned = false;
 
     while !shared.should_quit() {
         let g = shared.config_gen.load(Ordering::Acquire);
@@ -96,18 +101,27 @@ fn ping_loop(shared: Arc<Shared>) {
             if cfg.metrics.ping_host != host {
                 host = cfg.metrics.ping_host;
                 target = None;
+                warned = false;
+                resolved_at = None;
             }
         }
-        if !enabled {
+        if !enabled || host.trim().is_empty() {
             shared.ping_ms_x10.store(u32::MAX, Ordering::Relaxed);
             std::thread::park_timeout(Duration::from_millis(500));
             continue;
         }
-        if target.is_none() || resolved_at.elapsed() > Duration::from_secs(300) {
-            target = resolve(&host);
-            resolved_at = Instant::now();
-            if target.is_none() {
-                crate::log_warn!("Ping: impossible de résoudre « {host} »");
+        // Résolution DNS : toutes les 5 min, ou toutes les 30 s tant qu'elle
+        // échoue (hors ligne) — sans spammer le journal ni le DNS.
+        let retry = if target.is_some() { Duration::from_secs(300) } else { Duration::from_secs(30) };
+        if resolved_at.is_none_or(|t| t.elapsed() > retry) {
+            let r = resolve(&host);
+            resolved_at = Some(Instant::now());
+            if r.is_some() {
+                target = r;
+                warned = false;
+            } else if target.is_none() && !warned {
+                crate::log_warn!("Ping: impossible de résoudre « {host} » (nouvel essai toutes les 30 s)");
+                warned = true;
             }
         }
         let value = target.map_or(u32::MAX, |ip| unsafe {

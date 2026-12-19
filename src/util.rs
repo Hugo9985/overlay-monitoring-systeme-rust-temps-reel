@@ -52,6 +52,13 @@ pub fn parse_u32_utf16(s: &[u16]) -> Option<u32> {
     any.then_some(v)
 }
 
+/// `Instant::now() - d` sans panique : juste après le démarrage de Windows
+/// (lancement automatique), l'horloge monotone peut être inférieure à `d`.
+pub fn instant_ago(d: std::time::Duration) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    now.checked_sub(d).unwrap_or(now)
+}
+
 pub fn qpc_now() -> i64 {
     let mut v = 0i64;
     unsafe {

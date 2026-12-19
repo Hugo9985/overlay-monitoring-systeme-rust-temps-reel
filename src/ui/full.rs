@@ -78,9 +78,8 @@ fn layout(p: &mut Painter, v: &View) -> (i32, i32) {
             p.rect(left, y, cw, gh, track.with_alpha(25));
             if let Some(fr) = v.frames.filter(|_| ok) {
                 let cols = cw as usize;
-                // Échelle auto : max(33.3 ms, 1.2 × pire frame visible)
-                let worst = fr.recent(cols).fold(0.0f32, f32::max);
-                let scale = (worst * 1.2).max(33.3);
+                // Échelle auto par paliers, lissée par l'App (pas de sauts).
+                let scale = if v.ft_scale.is_finite() { v.ft_scale.max(16.7) } else { 33.3 };
                 p.graph(left, y, cw, gh, fr.recent(cols), scale, t.graph, Some(t.graph.with_alpha(45)));
                 // Repère 16.7 ms (60 FPS)
                 let ref_y = y + gh - 1 - ((gh - 1) as f32 * (16.7 / scale)).round() as i32;

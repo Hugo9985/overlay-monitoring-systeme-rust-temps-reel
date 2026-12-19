@@ -1,6 +1,6 @@
 [package]
 name = "perfoverlay"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Overlay de monitoring système ultra-léger pour Windows (FPS, frametime, CPU, GPU, RAM, réseau)"
@@ -43,6 +43,7 @@ features = [
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_System_Variant",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

@@ -8,7 +8,8 @@
     2. lance les tests puis `cargo build --release` ;
     3. assemble dist\PerfOverlay\ : perfoverlay.exe + config.toml (par défaut)
        + LISEZMOI.txt + outils\autoriser-fps.ps1 ;
-    4. compresse en .zip et affiche l'empreinte SHA-256.
+    4. compresse en .zip (un dossier PerfOverlay\ à la racine), vérifie son
+       contenu et affiche l'empreinte SHA-256.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\build_zip.ps1
@@ -66,7 +67,24 @@ try {
 
     $zip = Join-Path $dist "PerfOverlay-v$version-win64.zip"
     if (Test-Path $zip) { Remove-Item -LiteralPath $zip -Force }
-    Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
+    # Le dossier lui-même est archivé : l'extraction donne PerfOverlay\...
+    # au lieu d'éparpiller les fichiers dans Téléchargements.
+    Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
+
+    # Vérification : l'archive contient bien tout le nécessaire pour un lancement direct.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $names = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+        foreach ($required in @("PerfOverlay/perfoverlay.exe", "PerfOverlay/config.toml", "PerfOverlay/LISEZMOI.txt", "PerfOverlay/outils/autoriser-fps.ps1")) {
+            if ($names -notcontains $required) { throw "Archive incomplète : $required manquant." }
+        }
+        $cfgEntry = $archive.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq "PerfOverlay/config.toml" }
+        if ($cfgEntry.Length -lt 100) { throw "config.toml vide dans l'archive." }
+    }
+    finally {
+        $archive.Dispose()
+    }
 
     $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
     "$hash  $(Split-Path -Leaf $zip)" | Set-Content -Path "$zip.sha256" -Encoding ascii

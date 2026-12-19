@@ -24,7 +24,7 @@ Si une source est absente, la valeur affiche `--` : aucun plantage, aucune boît
 
 ## Installation (zip)
 
-1. Extraire `PerfOverlay-vX.Y.Z-win64.zip` n'importe où (dossier inscriptible : la config est sauvegardée à côté de l'exe).
+1. Extraire `PerfOverlay-vX.Y.Z-win64.zip` n'importe où : on obtient un dossier `PerfOverlay\` (à placer dans un dossier inscriptible : la config est sauvegardée à côté de l'exe).
 2. Lancer `perfoverlay.exe`. L'icône de la zone de notification donne accès au menu (clic droit) et permet d'afficher ou masquer l'overlay (double-clic).
 3. **FPS** : il faut les droits ETW une fois pour toutes. Faire un clic droit sur `outils\autoriser-fps.ps1`, puis *Exécuter avec PowerShell*, puis fermer et rouvrir la session Windows. Vérifier ensuite que la commande suivante affiche une ligne :
    ```bat
@@ -83,8 +83,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build_zip.ps1
 Le script lance les tests, compile en release (`opt-level=3`, `lto`, `codegen-units=1`, `strip`, `panic=abort`) puis produit :
 
 ```
-dist\PerfOverlay-v0.3.0-win64.zip         (perfoverlay.exe, config.toml, LISEZMOI.txt, outils\autoriser-fps.ps1)
-dist\PerfOverlay-v0.3.0-win64.zip.sha256
+dist\PerfOverlay-v0.4.0-win64.zip         (dossier PerfOverlay\ : perfoverlay.exe, config.toml, LISEZMOI.txt, outils\autoriser-fps.ps1)
+dist\PerfOverlay-v0.4.0-win64.zip.sha256
 ```
 
 La CI GitHub Actions (`.github/workflows/build.yml`) fait la même chose sur `windows-latest`. Elle publie aussi une Release quand on pousse un tag `v*`.
@@ -120,7 +120,9 @@ Leviers si besoin : baisser `render_hz` (5 suffit en mode Discret), monter `metr
 | FPS qui ne bougent plus ou AVG faux (v0.1.0) | Corrigé en v0.2.0. Les événements ETW arrivaient dans le désordre (un tampon par cœur CPU) et par paquets d'1 s, ce qui faisait perdre des images. Ils sont maintenant livrés dans l'ordre toutes les 100 ms. |
 | FPS bloqués après une pause du jeu (v0.2.0) | Corrigé en v0.3.0. Beaucoup de jeux affichent le menu pause sur une seconde swapchain ; l'overlay restait accroché à celle-ci après la reprise. Il suit maintenant la swapchain la plus active du jeu (bascule en moins d'une seconde). Si `target_process` est vide, revenez bien sur la fenêtre du jeu (premier plan). |
 | `FPS: aucun rendu détecté` | Le jeu n'est pas au premier plan, est en pause ou minimisé ; ou c'est un jeu Vulkan/OpenGL qui ne présente pas via DXGI. NVIDIA : *Méthode de présentation Vulkan/OpenGL → Préférer superposé sur DXGI*. Sinon, forcer `target_process = "jeu.exe"`. |
-| Overlay invisible en jeu | Plein écran exclusif « véritable » : passer le jeu en *fenêtré sans bordure*. |
+| Min / 1 % Low qui s'effondrent après un Alt-Tab (≤ v0.3.0) | Corrigé en v0.4.0 : le temps passé hors du jeu n'est plus compté comme une image. Un Alt-Tab bref (moins de 2 s sur une autre application qui affiche des images) ne remet plus AVG / Min / Max / 1 % Low à zéro. |
+| Overlay invisible en jeu | Plein écran exclusif « véritable » : passer le jeu en *fenêtré sans bordure*. En borderless, l'overlay se remet au premier plan dès que le jeu prend le focus. |
+| Réglages perdus / `config.toml.bak` apparu | `config.toml` contenait une erreur. Depuis la v0.4.0, seules les valeurs invalides reprennent leur valeur par défaut (voir `perfoverlay.log`). Si le fichier est illisible, l'original est copié en `config.toml.bak` avant d'être réécrit. |
 | Température CPU `--` | HWiNFO (*Shared Memory Support*) ou LibreHardwareMonitor (*Remote Web Server*) ne tourne pas. Si le libellé du capteur est inhabituel, le renseigner dans `cpu_temp_label`. |
 | Température GPU AMD/Intel `--` | Le pilote n'expose pas `ADAPTERPERFDATA` (WDDM < 2.4 ou pilote ancien). |
 | Un raccourci ne marche pas | Il est déjà pris par une autre application : voir `perfoverlay.log`, puis en changer dans `config.toml`. |

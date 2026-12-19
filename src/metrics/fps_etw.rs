@@ -153,14 +153,22 @@ pub fn start(producer: rtrb::Producer<FrameSample>, shared: Arc<Shared>) -> Resu
         let trace_copy = trace.Value;
         let alive = Arc::new(AtomicBool::new(true));
         let alive_thread = alive.clone();
-        let thread = std::thread::Builder::new()
-            .name("etw".into())
-            .spawn(move || {
-                let h = PROCESSTRACE_HANDLE { Value: trace_copy };
-                let _ = ProcessTrace(&[h], None, None);
-                alive_thread.store(false, Ordering::Release);
-            })
-            .ok();
+        let spawned = std::thread::Builder::new().name("etw".into()).spawn(move || {
+            let h = PROCESSTRACE_HANDLE { Value: trace_copy };
+            let _ = ProcessTrace(&[h], None, None);
+            alive_thread.store(false, Ordering::Release);
+        });
+        let thread = match spawned {
+            Ok(t) => Some(t),
+            Err(e) => {
+                // Sans consommateur, la session tournerait à vide : on la ferme.
+                crate::log_error!("ETW: thread de lecture impossible à créer : {e}");
+                let _ = CloseTrace(trace);
+                let _ = ControlTraceW(control, PCWSTR::null(), props.as_mut_ptr() as *mut _, EVENT_TRACE_CONTROL_STOP);
+                drop(Box::from_raw(ctx));
+                return Err(StartError::Other(0));
+            }
+        };
 
         crate::log_info!("ETW: session « {SESSION_NAME} » démarrée");
         Ok(EtwSession { control, name, props, trace, thread, alive, ctx })
