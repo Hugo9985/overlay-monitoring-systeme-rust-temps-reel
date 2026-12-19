@@ -240,6 +240,7 @@ pub struct App {
     /// Valeurs FPS affichées (mises à jour tous les FPS_TEXT_PERIOD).
     fps_shown: crate::stats::Computed,
     fps_text_due: Instant,
+    last_fps_debug: Instant,
     /// Échelle du graphe frametime (ms), lissée pour éviter les sauts.
     ft_scale: f32,
     /// Dernière fenêtre glissante choisie (restaurée en quittant le mode cumulatif).
@@ -476,6 +477,25 @@ impl App {
             if c.valid != self.fps_shown.valid || now >= self.fps_text_due {
                 self.fps_shown = c;
                 self.fps_text_due = now + FPS_TEXT_PERIOD;
+            }
+            // Diagnostic FPS seconde par seconde (option debug_log) : permet de
+            // voir, en mouvement, si une autre swapchain prend la main.
+            if self.cfg.general.debug_log && self.last_fps_debug.elapsed() >= Duration::from_secs(1) {
+                self.last_fps_debug = now;
+                let (main, list) = self.stats.swapchains(now_qpc);
+                let mut chains: heapless::String<160> = heapless::String::new();
+                for (id, n) in list.iter().filter(|(id, _)| *id != 0) {
+                    use std::fmt::Write;
+                    let mark = if *id == main { "*" } else { "" };
+                    let _ = write!(chains, " {mark}{id:x}={n}");
+                }
+                crate::log_info!(
+                    "[debug] FPS 1s: pid {} affiché {:.0} (frametime {:.2} ms), Present/s par swapchain [*=mesurée]:{chains}, bascules {}",
+                    self.render_pid,
+                    c.fps_now,
+                    c.frametime_ms,
+                    self.stats.swapchain_switches
+                );
             }
             if c.valid {
                 self.last_fps_valid_at = Some(Instant::now());
@@ -1203,6 +1223,7 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
         closed: false,
         fps_shown: Default::default(),
         fps_text_due: Instant::now(),
+        last_fps_debug: Instant::now(),
         ft_scale: 33.3,
         cpu_hist: History::new(),
         gpu_hist: History::new(),
