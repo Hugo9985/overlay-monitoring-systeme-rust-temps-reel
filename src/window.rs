@@ -2,9 +2,14 @@
 //! sans bordure, sans activation (ne vole jamais le focus du jeu), click-through
 //! quand elle est verrouillée.
 //!
-//! Boucle : `GetMessageW` bloquant + un timer à `render_hz`. Le thread UI dort
-//! entre deux ticks. À chaque tick : vidage du ring de frames, calcul des stats,
-//! redessin uniquement si quelque chose a changé, puis `UpdateLayeredWindow`.
+//! Boucle : `MsgWaitForMultipleObjectsEx` avec un délai calé sur la prochaine
+//! échéance de rendu (`render_hz`). Le thread UI dort entre deux ticks, mais le
+//! tick est appelé DIRECTEMENT par la boucle : il ne dépend plus de `WM_TIMER`,
+//! message de plus basse priorité que Windows ne génère que si la file est vide
+//! et qu'il peut retarder (power throttling / EcoQoS d'un processus en arrière-plan).
+//! Un `SetTimer` reste en secours pour les boucles modales (menu, glisser).
+//! À chaque tick : vidage du ring de frames, calcul des stats, redessin si
+//! nécessaire (au moins 1 fois/s), puis `UpdateLayeredWindow`.
 //!
 //! Ré-entrance : l'état vit dans un `RefCell` thread-local. Les messages envoyés
 //! de façon synchrone pendant qu'on le tient (ex. `SetWindowPos`) tombent sur
@@ -53,6 +58,13 @@ const ETW_SILENT: Duration = Duration::from_secs(15);
 const ETW_SILENT_COOLDOWN: Duration = Duration::from_secs(60);
 const ETW_LOST_CHECK: Duration = Duration::from_secs(30);
 const DEBUG_EVERY: Duration = Duration::from_secs(10);
+/// Écart anormal entre deux ticks : signalé dans le journal (diagnostic).
+const TICK_STALL: Duration = Duration::from_secs(2);
+/// Tolérance : un WM_TIMER (secours) arrivé un peu en avance compte quand même.
+const TICK_SLACK: Duration = Duration::from_millis(5);
+/// Messages traités au plus entre deux vérifications de l'échéance de rendu :
+/// une rafale de messages ne peut pas affamer le rendu.
+const MAX_MSGS_PER_TURN: u32 = 64;
 /// Message interne : la fenêtre au premier plan a changé (Alt-Tab, lancement d'un jeu).
 /// (WM_APP + 1/2 : metrics, + 10 : icône de notification.)
 const WM_APP_FOREGROUND: u32 = 0x8000 + 11;
@@ -214,6 +226,14 @@ pub struct App {
     ulw_failures: u32,
     force_reposition: bool,
     last_debug: Instant,
+    // ---- cadence de rendu (indépendante de WM_TIMER) ----
+    tick_every: Duration,
+    next_tick: Instant,
+    last_tick: Instant,
+    ticks: u64,
+    ticks_at_debug: u64,
+    max_tick_gap: Duration,
+    closed: bool,
     /// Échelle du graphe frametime (ms), lissée pour éviter les sauts.
     ft_scale: f32,
     /// Dernière fenêtre glissante choisie (restaurée en quittant le mode cumulatif).
@@ -246,8 +266,10 @@ pub struct App {
 impl App {
     fn handle(&mut self, msg: u32, wp: WPARAM, _lp: LPARAM) -> Option<Post> {
         match msg {
+            // Secours pendant les boucles modales (menu, glisser) : hors de
+            // celles-ci, c'est la boucle principale qui appelle tick_if_due().
             WM_TIMER if wp.0 == TIMER_RENDER => {
-                self.tick();
+                self.tick_if_due();
                 Some(Post::None)
             }
             WM_APP_METRICS => {
@@ -341,6 +363,33 @@ impl App {
     }
 
     // ---- boucle de rendu ----------------------------------------------------
+
+    /// Millisecondes avant la prochaine échéance de rendu (délai d'attente de
+    /// la boucle de messages).
+    fn ms_until_tick(&self) -> u32 {
+        self.next_tick.saturating_duration_since(Instant::now()).as_millis().min(1000) as u32
+    }
+
+    /// Appelé par la boucle principale après chaque lot de messages, et par le
+    /// WM_TIMER de secours : exécute un tick si l'échéance est atteinte.
+    fn tick_if_due(&mut self) {
+        if self.closed {
+            return;
+        }
+        let now = Instant::now();
+        if now + TICK_SLACK < self.next_tick {
+            return;
+        }
+        let gap = now.duration_since(self.last_tick);
+        if gap >= TICK_STALL {
+            crate::log_warn!("Rendu: aucun tick pendant {:.1} s (thread UI retardé), reprise", gap.as_secs_f32());
+        }
+        self.max_tick_gap = self.max_tick_gap.max(gap);
+        self.last_tick = now;
+        self.next_tick = now + self.tick_every;
+        self.ticks += 1;
+        self.tick();
+    }
 
     fn tick(&mut self) {
         // 1) Frames ETW -> stats (le ring est vidé même si l'overlay est masqué).
@@ -493,7 +542,16 @@ impl App {
         }
     }
 
-    fn debug_report(&self) {
+    fn debug_report(&mut self) {
+        let secs = DEBUG_EVERY.as_secs_f32();
+        crate::log_info!(
+            "[debug] Rendu: {:.1} ticks/s (attendu {:.1}), écart max {} ms",
+            (self.ticks - self.ticks_at_debug) as f32 / secs,
+            1.0 / self.tick_every.as_secs_f32(),
+            self.max_tick_gap.as_millis()
+        );
+        self.ticks_at_debug = self.ticks;
+        self.max_tick_gap = Duration::ZERO;
         let etw = self
             .etw
             .as_ref()
@@ -565,7 +623,11 @@ impl App {
             }
             return;
         }
-        let reposition = reposition || self.force_reposition;
+        // Position et taille toujours explicites (sauf pendant un glisser, où
+        // Windows déplace la fenêtre) : un UpdateLayeredWindow sans elles peut
+        // réussir sans que DWM n'affiche le nouveau contenu si la fenêtre a été
+        // redimensionnée ou déplacée par un tiers (changement de mode du jeu).
+        let reposition = reposition || self.force_reposition || !self.dragging;
         let Some(surface) = self.surface.as_mut() else { return };
         let (w, h) = (surface.w, surface.h);
         {
@@ -887,7 +949,10 @@ impl App {
     fn apply_runtime_settings(&mut self) {
         self.stats.set_window(self.cfg.fps.window_seconds);
         let ms = if self.cfg.general.visible { 1000 / self.cfg.general.render_hz.max(1) } else { HIDDEN_TICK_MS };
+        self.tick_every = Duration::from_millis(ms as u64);
+        self.next_tick = self.next_tick.min(Instant::now() + self.tick_every);
         unsafe {
+            // Secours uniquement (boucles modales) ; voir tick_if_due().
             SetTimer(Some(self.hwnd), TIMER_RENDER, ms, None);
         }
         // Démarre / arrête la capture ETW selon la config.
@@ -903,6 +968,7 @@ impl App {
 impl App {
     /// Libère ce qui est lié à la fenêtre (appelé sur WM_DESTROY, et par Drop).
     fn shutdown(&mut self) {
+        self.closed = true;
         self.flush_save();
         hotkeys::unregister_all(self.hwnd);
         unsafe {
@@ -998,6 +1064,7 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    opt_out_of_throttling();
 
     let (cfg, warn) = config::load_or_create(&cfg_path);
     if let Some(w) = warn {
@@ -1102,6 +1169,13 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
         ulw_failures: 0,
         force_reposition: false,
         last_debug: Instant::now(),
+        tick_every: Duration::from_millis(100),
+        next_tick: Instant::now(),
+        last_tick: Instant::now(),
+        ticks: 0,
+        ticks_at_debug: 0,
+        max_tick_gap: Duration::ZERO,
+        closed: false,
         ft_scale: 33.3,
         cpu_hist: History::new(),
         gpu_hist: History::new(),
@@ -1131,13 +1205,36 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
     });
     crate::log_info!("Overlay prêt");
 
-    // ---- boucle de messages ----
+    // ---- boucle de messages + rendu ----
+    // Plus de GetMessageW : on attend « un message OU l'échéance du prochain
+    // rendu », puis on appelle le tick nous-mêmes. Le rendu ne dépend donc plus
+    // de WM_TIMER (basse priorité, retardable) ni de l'arrivée d'un message.
     let mut msg = MSG::default();
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    'run: loop {
+        let wait = APP.with(|c| c.try_borrow().ok().and_then(|a| a.as_ref().map(App::ms_until_tick))).unwrap_or(50);
+        if wait > 0 {
+            unsafe {
+                MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
         }
+        let mut n = 0;
+        while n < MAX_MSGS_PER_TURN && unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                break 'run;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            n += 1;
+        }
+        APP.with(|c| {
+            if let Ok(mut g) = c.try_borrow_mut()
+                && let Some(app) = g.as_mut()
+            {
+                app.tick_if_due();
+            }
+        });
     }
 
     // ---- arrêt propre ----
@@ -1155,6 +1252,40 @@ pub fn run(cfg_path: PathBuf) -> Result<(), String> {
     }
     crate::log_info!("Arrêt");
     Ok(())
+}
+
+/// Windows 11 bride (EcoQoS : cœurs lents, minuteries ralenties) les processus
+/// qui n'ont pas de fenêtre au premier plan — exactement le cas d'un overlay
+/// pendant qu'un jeu tourne. On s'en exclut, et le thread UI (quelques
+/// dizaines de µs de travail par tick) passe en priorité « au-dessus de la
+/// normale » pour ne pas être affamé quand le jeu sature tous les cœurs.
+fn opt_out_of_throttling() {
+    use windows::Win32::System::Threading::*;
+    let set = |mask: u32| {
+        let st = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0, // 0 = bridage désactivé pour les bits de ControlMask
+        };
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                &st as *const _ as *const core::ffi::c_void,
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        }
+    };
+    // IGNORE_TIMER_RESOLUTION n'existe qu'à partir de Windows 11 : repli sans.
+    let full = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    if let Err(e) = set(full).or_else(|_| set(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)) {
+        crate::log_warn!("Exclusion du bridage d'énergie impossible : {e}");
+    }
+    unsafe {
+        if let Err(e) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) {
+            crate::log_warn!("Priorité du thread UI inchangée : {e}");
+        }
+    }
 }
 
 pub fn message_box(text: &str) {

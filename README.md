@@ -83,8 +83,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build_zip.ps1
 Le script lance les tests, compile en release (`opt-level=3`, `lto`, `codegen-units=1`, `strip`, `panic=abort`) puis produit :
 
 ```
-dist\PerfOverlay-v0.5.0-win64.zip         (dossier PerfOverlay\ : perfoverlay.exe, config.toml, LISEZMOI.txt, outils\autoriser-fps.ps1)
-dist\PerfOverlay-v0.5.0-win64.zip.sha256
+dist\PerfOverlay-v0.5.1-win64.zip         (dossier PerfOverlay\ : perfoverlay.exe, config.toml, LISEZMOI.txt, outils\autoriser-fps.ps1)
+dist\PerfOverlay-v0.5.1-win64.zip.sha256
 ```
 
 La CI GitHub Actions (`.github/workflows/build.yml`) fait la même chose sur `windows-latest`. Elle publie aussi une Release quand on pousse un tag `v*`.
@@ -122,6 +122,7 @@ Leviers si besoin : baisser `render_hz` (5 suffit en mode Discret), monter `metr
 | `FPS: aucun rendu détecté` | Le jeu n'est pas au premier plan, est en pause ou minimisé ; ou c'est un jeu Vulkan/OpenGL qui ne présente pas via DXGI. NVIDIA : *Méthode de présentation Vulkan/OpenGL → Préférer superposé sur DXGI*. Sinon, forcer `target_process = "jeu.exe"`. |
 | Valeurs figées au bout d'un moment (≤ v0.4.0) | Corrigé en v0.5.0, voir *Robustesse* plus bas. Chaque sonde tourne dans son thread, sous chien de garde : une valeur qui n'est plus mesurée s'affiche `--` au lieu de rester figée, et la sonde se réinitialise seule. Pour enquêter : `debug_log = true`, puis lire `perfoverlay.log`. |
 | FPS absents ou faux avec un launcher (Hytale…) | Depuis la v0.5.0, l'overlay mesure le processus qui dessine vraiment : la fenêtre au premier plan, ou un de ses processus enfants. Sinon, forcer `target_process = "NomDuJeu.exe"` (nom visible dans le Gestionnaire des tâches, onglet *Détails*). |
+| Overlay figé, ne se met à jour qu'en appuyant sur un raccourci (≤ v0.5.0) | Corrigé en v0.5.1. Le rendu dépendait uniquement de `WM_TIMER`, message de plus basse priorité que Windows peut retarder pour un processus en arrière-plan (bridage d'énergie / EcoQoS de Windows 11) ; un raccourci, lui, redessine directement. Le rendu est maintenant cadencé par la boucle principale, le processus est exclu du bridage, et chaque mise à jour fixe explicitement position et taille. Avec `debug_log = true`, le journal indique les ticks/s réels. |
 | Min / 1 % Low qui s'effondrent après un Alt-Tab (≤ v0.3.0) | Corrigé en v0.4.0 : le temps passé hors du jeu n'est plus compté comme une image. Un Alt-Tab bref (moins de 2 s sur une autre application qui affiche des images) ne remet plus AVG / Min / Max / 1 % Low à zéro. |
 | Overlay invisible en jeu | Plein écran exclusif « véritable » : passer le jeu en *fenêtré sans bordure*. En borderless, l'overlay se remet au premier plan dès que le jeu prend le focus. |
 | Réglages perdus / `config.toml.bak` apparu | `config.toml` contenait une erreur. Depuis la v0.4.0, seules les valeurs invalides reprennent leur valeur par défaut (voir `perfoverlay.log`). Si le fichier est illisible, l'original est copié en `config.toml.bak` avant d'être réécrit. |
@@ -168,7 +169,7 @@ src/
 
 **Capture FPS.** La session ETW utilise un tampon commun à tous les cœurs (`EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING`) : les événements arrivent dans l'ordre chronologique. Un *flush* toutes les 100 ms (`EVENT_TRACE_USE_MS_FLUSH_TIMER`) limite la latence. Seule la swapchain principale du jeu est comptée : les fenêtres secondaires (launcher, overlay intégré) ne doublent pas les FPS. Si la session est arrêtée par un autre outil, un chien de garde la relance.
 
-**Threads.** Le thread *UI* dort sur `GetMessageW` et se réveille via un timer à `render_hz`. Le *collecteur* supervise les sondes (une par thread) et publie un `Snapshot` par triple buffer, sans verrou. Le thread *ETW* pousse les `Present()` de tous les processus dans un ring SPSC `rtrb` de 16 384 entrées, pré-alloué. Le thread *ping* est isolé, car `IcmpSendEcho` est bloquant.
+**Threads.** Le thread *UI* dort sur `MsgWaitForMultipleObjectsEx` jusqu'au prochain message ou à la prochaine échéance de rendu (`render_hz`), puis appelle lui-même le tick : le rendu ne dépend pas de `WM_TIMER` (gardé seulement en secours pendant un menu ou un glisser). Le processus est exclu du bridage d'énergie de Windows 11 et le thread UI tourne en priorité « au-dessus de la normale ». Le *collecteur* supervise les sondes (une par thread) et publie un `Snapshot` par triple buffer, sans verrou. Le thread *ETW* pousse les `Present()` de tous les processus dans un ring SPSC `rtrb` de 16 384 entrées, pré-alloué. Le thread *ping* est isolé, car `IcmpSendEcho` est bloquant.
 
 **Robustesse (v0.5.0).** Aucune valeur ne peut rester figée sans le signaler :
 - *Sondes isolées.* CPU, GPU, température, réseau et audio mesurent chacun dans leur propre thread. Le collecteur ne fait plus qu'assembler leurs résultats, il ne fait aucun appel bloquant.
@@ -176,7 +177,7 @@ src/
 - *Erreurs.* Après 5 s d'erreurs consécutives, la sonde recrée ses handles (requête PDH, NVML, COM, interface réseau).
 - *Valeurs périmées.* Sans mesure réussie depuis environ 3 s, les valeurs de la sonde s'affichent `--`.
 - *ETW.* La session est recréée si elle s'arrête, ou si elle devient muette alors que le jeu affichait des FPS. Les événements perdus sont journalisés. L'arrêt de la session ne bloque jamais l'interface.
-- *Affichage.* Il est redessiné au moins une fois par seconde. Un échec d'`UpdateLayeredWindow` ou une surface perdue (changement de mode d'affichage) est réessayé, et la surface est recréée si besoin.
+- *Affichage.* Il est redessiné au moins une fois par seconde, par la boucle principale (pas par `WM_TIMER`, voir v0.5.1). Un tick retardé de plus de 2 s est journalisé. Un échec d'`UpdateLayeredWindow` ou une surface perdue (changement de mode d'affichage) est réessayé, et la surface est recréée si besoin.
 
 Chaque incident est noté dans `perfoverlay.log` : quelle sonde, depuis combien de secondes, dernière erreur et son horodatage.
 
